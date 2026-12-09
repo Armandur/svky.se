@@ -1,0 +1,24 @@
+services:
+  svky:
+    env_file: !reset []
+    depends_on: !reset []
+    environment:
+      BASE_URL: ${BASE_URL:?}
+      SECRET_KEY: lokalt-prov-utan-riktiga-sessioner
+    ports: !reset []
+    volumes:
+      - ${TJANS_PROVKATALOG:?}/data:/app/data
+      - ./app:/app/app:ro
+  caddy-tjanster:
+    pull_policy: never
+  publicerare:
+    volumes:
+      - ${TJANS_PROVKATALOG:?}/data:/databas:ro
+  stubb:
+    image: python:3.12-slim
+    pull_policy: never
+    command: ["python", "-u", "/prov/stubb.py"]
+    volumes:
+      - ./tests/tjansteproxy:/prov:ro
+      - ./app/static/fonts:/fonts:ro
+    networks: [tjanster]
