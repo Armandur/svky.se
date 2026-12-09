@@ -361,9 +361,14 @@
     <div style="font-size:.83rem; color:var(--muted);">
       Kolla din inkorg och klicka på aktiveringslänken för att aktivera.
     </div>
-    {% elif link.status == 3 and link.converted_bundle_id %}
+    {% elif link.kodsamling_id is not none %}
     <div style="font-size:.83rem; color:var(--muted);">
-      Länken konverterades till samlingen <a href="/{{ link.code }}" style="color:var(--blue-dark); font-weight:600;">svky.se/{{ link.code }}</a> och kan därför inte återaktiveras.
+      Länken blev samlingen <a href="/mina-samlingar/{{ link.kodsamling_id }}" style="color:var(--blue-dark); font-weight:600;">svky.se/{{ link.code }}</a>.
+      {% if link.kodsamling_status == 3 %}
+      På samlingens sida kan du återaktivera den eller göra om den till kortlänk.
+      {% elif link.kodsamling_status == 2 %}
+      En administratör avaktiverade samlingen. Kontakta en administratör.
+      {% endif %}
     </div>
     {% elif link.status == 3 %}
     <div style="font-size:.83rem; color:var(--muted);">

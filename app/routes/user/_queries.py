@@ -1,13 +1,16 @@
 """Gemensamma SQL-helpers för user-routes."""
 
+from app.namnkatalog import samling_for_lankkod_sql
+
 
 def fetch_user_links(db, user_id: int) -> list[dict]:
     rows = db.execute(
-        """SELECT l.id, l.code, l.target_url, l.status, l.note,
+        f"""SELECT l.id, l.code, l.target_url, l.status, l.note,
                   l.created_at, l.last_used_at,
                   (SELECT COUNT(*) FROM clicks WHERE link_id=l.id) AS click_count,
-                  (SELECT b.id FROM bundles b WHERE b.code=l.code AND b.status=1 LIMIT 1) AS converted_bundle_id
+                  kodsamling.id AS kodsamling_id, kodsamling.status AS kodsamling_status
              FROM links l
+                  {samling_for_lankkod_sql("l.code")}
             WHERE l.owner_id=?
          ORDER BY l.created_at DESC""",
         (user_id,),

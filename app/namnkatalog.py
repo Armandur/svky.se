@@ -27,6 +27,15 @@ def _normaliserad_sql(column: str) -> str:
     return f"lower(trim({column}, char(9,10,11,12,13,32)))"
 
 
+def samling_for_lankkod_sql(column: str) -> str:
+    return f"""
+        LEFT JOIN name_registry kodreservation
+          ON kodreservation.name={_normaliserad_sql(column)}
+         AND kodreservation.owner_type='bundle'
+        LEFT JOIN bundles kodsamling ON kodsamling.id=kodreservation.owner_id
+    """
+
+
 def reservation(db: sqlite3.Connection, code: str) -> sqlite3.Row | None:
     return db.execute(
         "SELECT owner_type, owner_id FROM name_registry WHERE name=?",

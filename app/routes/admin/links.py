@@ -3,6 +3,7 @@
 import logging
 import secrets
 from datetime import UTC, datetime, timedelta
+from urllib.parse import urlencode
 
 from fastapi import APIRouter, Form, HTTPException, Request
 from fastapi.responses import RedirectResponse
@@ -13,7 +14,14 @@ from app.csrf import get_csrf_secret, validate_csrf_token
 from app.database import get_db
 from app.deps import get_admin_or_redirect
 from app.mail import MailError, skicka_verifieringsmail
-from app.namnkatalog import NAMNET_UPPTAGET, har_reservation, normalisera_namn, reservation
+from app.namnkatalog import (
+    KONVERTERAD,
+    NAMNET_UPPTAGET,
+    har_reservation,
+    normalisera_namn,
+    reservation,
+    samling_for_lankkod_sql,
+)
 from app.ownership import move_twin_rows
 from app.routes.user.links import _qr_paket, _qr_svar
 from app.templating import templates
@@ -81,8 +89,9 @@ async def admin_links(
             f"""SELECT l.id, l.code, l.target_url, l.status, l.note,
                        l.created_at, l.last_used_at, u.email AS owner_email,
                        (SELECT COUNT(*) FROM clicks WHERE link_id=l.id) AS click_count,
-                       (SELECT b.id FROM bundles b WHERE b.code=l.code AND b.status=1 LIMIT 1) AS active_bundle_id
+                       kodsamling.id AS kodsamling_id, kodsamling.status AS kodsamling_status
                 FROM links l LEFT JOIN users u ON l.owner_id=u.id
+                {samling_for_lankkod_sql("l.code")}
                 {where}
                 ORDER BY l.created_at DESC
                 LIMIT ? OFFSET ?""",
@@ -220,8 +229,10 @@ async def admin_link_detail(request: Request, link_id: int):
 
     with get_db() as db:
         link = db.execute(
-            """SELECT l.*, u.email AS owner_email
+            f"""SELECT l.*, u.email AS owner_email,
+                       kodsamling.id AS kodsamling_id, kodsamling.status AS kodsamling_status
                FROM links l LEFT JOIN users u ON l.owner_id=u.id
+               {samling_for_lankkod_sql("l.code")}
                WHERE l.id=?""",
             (link_id,),
         ).fetchone()
@@ -285,19 +296,23 @@ async def admin_toggle_link(request: Request, link_id: int, csrf_token: str = Fo
     admin = get_admin_or_redirect(request)
 
     with get_db(write_lock=True) as db:
-        row = db.execute("SELECT status, code FROM links WHERE id=?", (link_id,)).fetchone()
+        row = db.execute(
+            f"""SELECT l.status, l.code, kodsamling.id AS kodsamling_id
+                 FROM links l {samling_for_lankkod_sql("l.code")} WHERE l.id=?""",
+            (link_id,),
+        ).fetchone()
         if not row:
             raise HTTPException(status_code=404)
+        if row["kodsamling_id"] is not None:
+            query = urlencode({"error": "converted_bundle", "code": row["code"]})
+            return RedirectResponse(url=f"/admin/links?{query}", status_code=303)
 
         if row["status"] in (LinkStatus.ACTIVE, LinkStatus.PENDING):
             new_status = LinkStatus.DISABLED_ADMIN
             action = "admin_deactivate"
         else:
             if not har_reservation(db, "link", link_id):
-                return RedirectResponse(
-                    url=f"/admin/links?error=converted_bundle&code={row['code']}",
-                    status_code=303,
-                )
+                raise HTTPException(status_code=409, detail=KONVERTERAD)
             new_status = LinkStatus.ACTIVE
             action = "admin_reactivate"
 

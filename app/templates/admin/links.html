@@ -48,8 +48,9 @@ td.actions { white-space: nowrap; }
 
 {% if error == 'converted_bundle' %}
 <div class="alert alert-warning" style="max-width:900px; margin-bottom:16px;">
-  Länken <strong>svky.se/{{ error_code }}</strong> kan inte återaktiveras - den har konverterats till en aktiv samling.
-  <a href="/admin/bundles?q={{ error_code }}">Visa samlingen</a>
+  Koden hör till samlingen <strong>svky.se/{{ error_code }}</strong>.
+  Konvertera samlingen om koden ska bli en kortlänk igen.
+  <a href="/admin/bundles?q={{ error_code | urlencode }}">Hitta samlingen</a>
 </div>
 {% endif %}
 
@@ -124,10 +125,10 @@ td.actions { white-space: nowrap; }
       <tr>
         <td>
           <a href="/admin/links/{{ link.id }}" class="code-link">{{ link.code }}</a>
-          {% if link.active_bundle_id %}
-          <a href="/admin/bundles/{{ link.active_bundle_id }}" title="Konverterad till samling"
-             style="font-size:.7rem; background:var(--blue-pale); color:var(--blue-dark); border-radius:10px; padding:1px 7px; margin-left:4px; text-decoration:none; white-space:nowrap;">
-            📋 Samling
+          {% if link.kodsamling_id is not none %}
+          <a href="/admin/bundles/{{ link.kodsamling_id }}" title="Koden hör till samlingen"
+             style="display:inline-block; font-size:.75rem; background:var(--blue-pale); color:var(--blue-dark); border-radius:10px; padding:1px 7px; text-decoration:none; white-space:nowrap;">
+            Samling ({{ 'aktiv' if link.kodsamling_status == 1 else 'avaktiverad' }})
           </a>
           {% endif %}
         </td>
@@ -161,9 +162,7 @@ td.actions { white-space: nowrap; }
             <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
             <button type="submit" class="btn btn-danger btn-sm">Avaktivera</button>
           </form>
-          {% elif link.active_bundle_id %}
-          <a href="/admin/bundles/{{ link.active_bundle_id }}" class="btn btn-secondary btn-sm" title="Länken har konverterats till en samling - kan ej återaktiveras" style="font-size:.78rem;">📋 Se samling</a>
-          {% else %}
+          {% elif link.kodsamling_id is none %}
           <form action="/admin/links/{{ link.id }}/toggle" method="post" style="display:inline;">
             <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
             <button type="submit" class="btn btn-primary btn-sm">Återaktivera</button>

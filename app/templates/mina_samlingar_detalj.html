@@ -380,6 +380,9 @@ select:focus {
 
       <!-- Danger zone -->
       <div class="danger-zone">
+        {% if bundle.status == 2 %}
+        <p>En administratör avaktiverade samlingen. Kontakta en administratör.</p>
+        {% else %}
         <h3>Konvertera</h3>
         <p style="font-size:.8rem; color:var(--muted); margin-bottom:8px;">
           Gör om samlingen till en enkel kortlänk med samma kod. Samlingen avaktiveras.
@@ -402,6 +405,12 @@ select:focus {
           </form>
         </div>
 
+        {% if bundle.status == 3 %}
+        <form method="post" action="/mina-samlingar/{{ bundle.id }}/reactivate" style="margin-top:16px;">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+          <button type="submit" class="btn btn-primary btn-sm">Återaktivera samlingen</button>
+        </form>
+        {% else %}
         <h3 style="margin-top:16px;">Avaktivera</h3>
         <p style="font-size:.8rem; color:var(--muted); margin-bottom:10px;">Samlingen slutar vara synlig offentligt men raderas inte.</p>
         <form method="post" action="/mina-samlingar/{{ bundle.id }}/deactivate">
@@ -412,6 +421,8 @@ select:focus {
             Avaktivera samling
           </button>
         </form>
+        {% endif %}
+        {% endif %}
       </div>
     </div>
   </div>

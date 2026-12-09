@@ -981,6 +981,16 @@ async def konvertera_samling_till_lankar(
         bundle = _get_own_bundle(db, bundle_id, user["id"])
         if not har_reservation(db, "bundle", bundle_id):
             raise HTTPException(status_code=409, detail=KONVERTERAD)
+        if bundle["status"] == 2:
+            return templates.TemplateResponse(
+                "error.html",
+                {
+                    "request": request,
+                    "user": user,
+                    "message": "En administratör avaktiverade samlingen. Kontakta en administratör.",
+                },
+                status_code=403,
+            )
         konvertera_samling_till_kortlank(db, bundle, target_url, 3)
 
     return RedirectResponse(url="/mina-lankar", status_code=303)

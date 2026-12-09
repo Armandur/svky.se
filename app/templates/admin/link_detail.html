@@ -98,6 +98,11 @@
     {% if total_clicks %}
     <a href="/admin/links/{{ link.id }}/nollstall-klick" class="btn btn-secondary btn-sm">Nollställ klick</a>
     {% endif %}
+    {% if link.kodsamling_id is not none %}
+    <a href="/admin/bundles/{{ link.kodsamling_id }}" class="btn btn-secondary btn-sm">
+      Samling ({{ 'aktiv' if link.kodsamling_status == 1 else 'avaktiverad' }})
+    </a>
+    {% else %}
     <form action="/admin/links/{{ link.id }}/toggle" method="post">
       <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
       {% if link.status in (1, 0) %}
@@ -106,6 +111,7 @@
       <button class="btn btn-primary btn-sm">Återaktivera</button>
       {% endif %}
     </form>
+    {% endif %}
   </div>
 </div>
 
