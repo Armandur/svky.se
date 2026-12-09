@@ -1,0 +1,11 @@
+{
+	admin unix//run/svky-caddy/admin.sock|0600
+	persist_config off
+}
+
+http://:8000 {
+	reverse_proxy svky:8000 {
+		header_up X-Forwarded-For {remote_host}
+		header_up X-Forwarded-Proto https
+	}
+}

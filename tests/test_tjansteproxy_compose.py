@@ -1,0 +1,321 @@
+import http.client
+import json
+import os
+import sqlite3
+import subprocess
+import time
+import uuid
+from pathlib import Path
+
+import pytest
+
+from app.namnkatalog import reservera_tjanstenamn
+from app.tjansterevision import Tjanstevag, spara_onskad_revision
+
+pytestmark = pytest.mark.skipif(
+    os.getenv("SVKY_TJANSTEPROXY_PROV") != "1", reason="Startar en lokal Compose-stack"
+)
+
+_ROT = Path(__file__).resolve().parents[1]
+_MAL = {
+    "namn": "Testmål",
+    "vard": "stubb",
+    "port": 8080,
+    "halsovag": "/healthz",
+    "publika_vagar": {
+        "/": "/widget",
+        "/rss.xml": "/rss.xml",
+        "/widget.js": "/widget.js",
+        "/widget.css": "/widget.css",
+        "/font.woff2": "/font.woff2",
+        "/revision": "/widget/revision",
+        "/omdirigering": "/omdirigering",
+    },
+    "cors": ["/font.woff2", "/revision"],
+}
+
+
+def _vanta(las, villkor, sekunder=45):
+    slut = time.monotonic() + sekunder
+    senaste = None
+    while time.monotonic() < slut:
+        try:
+            senaste = las()
+            if villkor(senaste):
+                return senaste
+        except (OSError, http.client.HTTPException, subprocess.CalledProcessError) as fel:
+            senaste = fel
+        time.sleep(0.25)
+    raise AssertionError(f"Provet fick senast {senaste!r}")
+
+
+class Stack:
+    def __init__(self, tmp_path):
+        self.namn = f"svky-tjansteprov-{uuid.uuid4().hex[:8]}"
+        self.port = int(subprocess.check_output(["svc", "port"], text=True).strip())
+        self.origin = f"http://127.0.0.1:{self.port}"
+        self.data = tmp_path / "data"
+        self.data.mkdir()
+        self.register = tmp_path / "mal"
+        self.register.mkdir()
+        self.databas = self.data / "links.db"
+        self.malfil = self.register / "mal.json"
+        self.malfil.write_text(json.dumps({"stubb": _MAL}))
+        self.env = {
+            **os.environ,
+            "BASE_URL": self.origin,
+            "SVKY_IMAGE": "ghcr.io/armandur/svky.se:latest",
+            "SVKY_STAGING_CADDY_PORT": str(self.port),
+            "SVKY_STAGING_TARGETS_DIR": str(self.register),
+            "TJANS_PROVKATALOG": str(tmp_path),
+        }
+
+    def compose(self, *args, check=True):
+        return subprocess.run(
+            [
+                "docker",
+                "compose",
+                "-p",
+                self.namn,
+                "--profile",
+                "tjansteproxy",
+                "-f",
+                "docker-compose.staging.yml",
+                "-f",
+                "tests/tjansteproxy/compose.yml",
+                *args,
+            ],
+            env=self.env,
+            cwd=_ROT,
+            text=True,
+            capture_output=True,
+            timeout=60,
+            check=check,
+        )
+
+    def get(self, vag, headers=None, method="GET"):
+        anslutning = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            anslutning.request(method, vag, headers=headers or {})
+            svar = anslutning.getresponse()
+            return (
+                svar.status,
+                {key.lower(): value for key, value in svar.getheaders()},
+                svar.read(),
+            )
+        finally:
+            anslutning.close()
+
+    def status(self):
+        resultat = self.compose("exec", "-T", "svky", "cat", "/app/tjanstestatus/status.json")
+        return json.loads(resultat.stdout)
+
+    def spara(self, revision, *vagar):
+        with sqlite3.connect(self.databas) as db:
+            db.execute("BEGIN IMMEDIATE")
+            for vag in vagar:
+                reservera_tjanstenamn(db, vag.service_id, vag.prefix)
+            return spara_onskad_revision(db, revision, vagar)
+
+
+@pytest.fixture
+def stack(tmp_path):
+    stack = Stack(tmp_path)
+    registrerad = False
+    try:
+        stack.compose(
+            "up",
+            "--pull",
+            "never",
+            "--build",
+            "-d",
+            "svky",
+            "caddy-tjanster",
+            "publicerare",
+            "stubb",
+        )
+        _vanta(lambda: stack.get("/healthz"), lambda svar: svar[0] == 200)
+        container = stack.compose("ps", "-q", "caddy-tjanster").stdout.strip()
+        pid = subprocess.check_output(
+            ["docker", "inspect", "-f", "{{.State.Pid}}", container], text=True
+        ).strip()
+        subprocess.run(
+            [
+                "svc",
+                "register",
+                stack.namn,
+                "--port",
+                str(stack.port),
+                "--project",
+                "svky",
+                "--pid",
+                pid,
+            ],
+            check=True,
+        )
+        registrerad = True
+        assert f":{stack.port}" in subprocess.check_output(["ss", "-tln"], text=True)
+        yield stack
+    except Exception as fel:
+        if isinstance(fel, subprocess.CalledProcessError):
+            print(fel.stderr)
+        print(stack.compose("logs", "--tail", "60", check=False).stdout)
+        raise
+    finally:
+        stack.compose("down", "-v", check=False)
+        if registrerad:
+            subprocess.run(["svc", "unregister", stack.namn], check=True)
+
+
+def test_staging_publicerar_hel_revision_och_isolerar_tjansten(stack):
+    with sqlite3.connect(stack.databas) as db:
+        db.execute(
+            "INSERT INTO links(code, target_url, status) VALUES ('bibelordextra', ?, 1)",
+            ("https://www.svenskakyrkan.se/",),
+        )
+    stack.spara(0, Tjanstevag(1, "bibelord", "stubb"))
+    status = _vanta(stack.status, lambda s: s["tillampad_revision"] == 1)
+    assert status["mal"]["stubb"]["frisk"] is True
+    assert status["fel"] == []
+
+    kod, headers, body = stack.get(
+        "/bibelord", {"Cookie": "session=lokal-provsession", "Authorization": "Bearer prov"}
+    )
+    assert kod == 200
+    assert b"Provvers" in body
+    assert headers["content-security-policy"].startswith("sandbox allow-scripts;")
+    assert "allow-same-origin" not in headers["content-security-policy"]
+    assert headers["x-stubb-fick-cookie"] == headers["x-stubb-fick-auth"] == "False"
+    assert not {
+        "set-cookie",
+        "clear-site-data",
+        "service-worker-allowed",
+        "access-control-allow-credentials",
+        "access-control-allow-origin",
+    }.intersection(headers)
+    assert stack.get("/bibelord/admin")[0] == 404
+    assert stack.get("/bibelord/healthz")[0] == 404
+    assert stack.get("/bibelord", method="POST")[0] == 404
+    assert stack.get("/bibelord/rss.xml?visa=text")[2] == b"/rss.xml?visa=text"
+    kod, headers, _ = stack.get("/bibelord/omdirigering")
+    assert kod == 502
+    assert "location" not in headers
+    for vag in ("/bibelord/revision", "/bibelord/font.woff2"):
+        kod, headers, _ = stack.get(vag, {"Origin": "null"})
+        assert kod == 200
+        assert headers["access-control-allow-origin"] == "*"
+        assert "access-control-allow-credentials" not in headers
+    assert "GET /admin " not in stack.compose("logs", "stubb").stdout
+    if webblasare := os.getenv("SVKY_TJANSTEPROXY_WEBBLASARE"):
+        subprocess.run(
+            [webblasare, "tests/tjansteproxy/webblasare.py", stack.origin],
+            cwd=_ROT,
+            check=True,
+            timeout=30,
+        )
+
+    config = json.loads(stack.compose("config", "--format", "json").stdout)
+    app = config["services"]["svky"]
+    assert {v["target"] for v in app["volumes"]} == {
+        "/app/data",
+        "/app/app",
+        "/app/tjanstestatus",
+    }
+    assert set(app["networks"]) == {"default"}
+    assert set(config["services"]["publicerare"]["networks"]) == {"tjanster"}
+    stack.compose(
+        "exec",
+        "-T",
+        "svky",
+        "sh",
+        "-ec",
+        "test ! -e /run/svky-caddy/admin.sock && test ! -e /var/run/docker.sock "
+        "&& test ! -e /mal/mal.json && ! touch /app/tjanstestatus/skrivprov",
+    )
+    stack.compose(
+        "exec",
+        "-T",
+        "publicerare",
+        "sh",
+        "-ec",
+        "! touch /mal/skrivprov && ! touch /databas/skrivprov",
+    )
+    stack.compose(
+        "exec",
+        "-T",
+        "svky",
+        "python",
+        "-c",
+        "import socket; s=socket.socket(); s.settimeout(2); "
+        "assert s.connect_ex(('caddy-tjanster', 2019)) != 0",
+    )
+
+    stack.spara(1, Tjanstevag(1, "bibelord", "stubb"), Tjanstevag(2, "annat", "okant"))
+    status = _vanta(stack.status, lambda s: s["onskad_revision"] == 2)
+    assert status["tillampad_revision"] == 1
+    assert status["fel"] == ["Mål okant är inte godkänt."]
+    stack.compose("restart", "publicerare", "caddy-tjanster")
+    _vanta(lambda: stack.get("/bibelord"), lambda svar: svar[0] == 200)
+    assert stack.status()["tillampad_revision"] == 1
+
+    stack.compose("stop", "stubb")
+    _vanta(stack.status, lambda s: not s["mal"]["stubb"]["frisk"])
+    assert stack.get("/bibelord")[0] == 502
+    kod, headers, _ = stack.get("/bibelordextra")
+    assert (kod, headers["location"]) == (302, "https://www.svenskakyrkan.se/")
+    assert "access-control-allow-origin" not in headers
+    assert "sandbox" not in headers.get("content-security-policy", "")
+
+    ny_fil = stack.register / "ny.json"
+    ny_fil.write_text("{}")
+    ny_fil.replace(stack.malfil)
+    status = _vanta(stack.status, lambda s: s["aktiva_vagar"] == [])
+    assert status["tillampad_revision"] is None
+    assert stack.get("/bibelord")[0] == 404
+    assert stack.get("/bibelordextra")[0] == 302
+
+
+def test_staging_aterstaller_verklig_caddy_efter_fel_vid_bekraftelsen(stack):
+    stack.spara(0, Tjanstevag(1, "bibelord", "stubb"))
+    _vanta(stack.status, lambda s: s["tillampad_revision"] == 1)
+    stack.compose("stop", "publicerare")
+    stack.spara(1, Tjanstevag(2, "annat", "stubb"))
+    resultat = stack.compose(
+        "run",
+        "--rm",
+        "--no-deps",
+        "-T",
+        "publicerare",
+        "python",
+        "-c",
+        """
+import sys
+from drift.tjansteproxy import publicerare
+
+ladda = publicerare.Caddy.ladda
+laddningar = []
+
+def fel_vid_forsta_bekraftelsen(caddy, config):
+    ladda(caddy, config)
+    laddningar.append(len(laddningar) + 1)
+    print(f'Caddy laddade konfiguration {laddningar[-1]}', flush=True)
+    if len(laddningar) == 1:
+        raise RuntimeError('Planerat provfel efter laddning.')
+
+publicerare.Caddy.ladda = fel_vid_forsta_bekraftelsen
+sys.argv = ['publicerare', '--en-gang']
+publicerare.main()
+""",
+        check=False,
+    )
+    assert resultat.returncode == 1
+    assert resultat.stdout.splitlines() == [
+        "Caddy laddade konfiguration 1",
+        "Caddy laddade konfiguration 2",
+    ]
+    assert stack.get("/bibelord")[0] == 200
+    assert stack.get("/annat")[0] == 404
+    status = stack.status()
+    assert status["onskad_revision"] == 2
+    assert status["tillampad_revision"] == 1
+    assert status["fel"] == ["Planerat provfel efter laddning."]

@@ -1,6 +1,7 @@
 import asyncio
 import logging
-from contextlib import asynccontextmanager
+import os
+from contextlib import ExitStack, asynccontextmanager
 
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
@@ -9,7 +10,7 @@ from jinja2 import pass_context
 
 from app.config import MILJO
 from app.csrf import generate_csrf_token, get_csrf_secret
-from app.database import init_db, log_page_view, run_periodic_cleanup
+from app.database import get_db, init_db, log_page_view, run_periodic_cleanup
 from app.deps import RedirectRequired
 from app.routes import (
     admin,
@@ -48,15 +49,20 @@ async def lifespan(app: FastAPI):
         run_periodic_cleanup()
     except Exception as e:  # pragma: no cover
         log.exception("Initial rensning misslyckades: %s", e)
-    cleanup_task = asyncio.create_task(_cleanup_loop())
-    try:
-        yield
-    finally:
-        cleanup_task.cancel()
-        try:  # noqa: SIM105
-            await cleanup_task
-        except (asyncio.CancelledError, Exception):
-            pass
+    with ExitStack() as resurser:
+        if os.environ.get("TJANS_PUBLICERING") == "1":
+            # Publicerarens skrivskyddade mount kräver att SQLite behåller WAL-filerna.
+            wal = resurser.enter_context(get_db())
+            wal.execute("SELECT 1 FROM sqlite_schema LIMIT 1").fetchone()
+        cleanup_task = asyncio.create_task(_cleanup_loop())
+        try:
+            yield
+        finally:
+            cleanup_task.cancel()
+            try:  # noqa: SIM105
+                await cleanup_task
+            except (asyncio.CancelledError, Exception):
+                pass
 
 
 _TRACKED_PATHS = {

@@ -18,13 +18,14 @@ services:
     # "samma version" vara ett kontrollerbart påstående. Obligatorisk med :?
     # så stacken vägrar starta odefinierad i stället för att tyst dra :latest.
     image: ${SVKY_IMAGE:?ange SVKY_IMAGE som ghcr.io/armandur/svky.se@sha256:...}
+    env_file: .env.staging
     volumes:
       - ./data-staging:/app/data
-    env_file: .env.staging
+      - tjanstestatus:/app/tjanstestatus:ro
     environment:
-      # Caddy står inte framför staging, tailscaled gör det. Adressen är
-      # ändå containernätets, så samma resonemang som i produktionen gäller.
+      # Tailscale Serve eller staging-Caddy står framför appen.
       FORWARDED_ALLOW_IPS: "*"
+      TJANS_PUBLICERING: "1"
       # Ger den gula markeringen överst på varje sida. Styr INGEN spärr -
       # att posten fångas beror på SMTP_HOST nedan, inte på den här.
       MILJO: staging
@@ -62,3 +63,43 @@ services:
         limits:
           cpus: "0.25"
           memory: 128M
+
+  caddy-tjanster:
+    profiles: [tjansteproxy]
+    image: caddy:2-alpine
+    command: ["caddy", "run", "--config", "/etc/caddy/Caddyfile.staging", "--adapter", "caddyfile"]
+    ports:
+      - "127.0.0.1:${SVKY_STAGING_CADDY_PORT:-8002}:8000"
+    volumes:
+      - ./Caddyfile.staging:/etc/caddy/Caddyfile.staging:ro
+      - caddy_admin:/run/svky-caddy
+    networks: [default, tjanster]
+    restart: unless-stopped
+
+  publicerare:
+    profiles: [tjansteproxy]
+    build:
+      context: .
+      dockerfile: drift/tjansteproxy/Dockerfile
+    environment:
+      TJANS_PUBLIC_ORIGIN: "${BASE_URL:-https://svky-server.ussuri-tawny.ts.net:8443}"
+    volumes:
+      - ./data-staging:/databas:ro
+      - ${SVKY_STAGING_TARGETS_DIR:-./tjanstemal-staging}:/mal:ro
+      - caddy_admin:/run/svky-caddy:ro
+      - publicerarjournal:/var/lib/svky-publisher
+      - tjanstestatus:/status
+    networks: [tjanster]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
+
+volumes:
+  caddy_admin:
+  publicerarjournal:
+  tjanstestatus:
+
+networks:
+  tjanster:
+    internal: true
