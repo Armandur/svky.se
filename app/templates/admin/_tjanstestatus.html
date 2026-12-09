@@ -1,0 +1,8 @@
+  <p>Begärd revision <strong>{{ onskad }}</strong> · Revision i Caddy
+    <strong>{{ status.tillampad_revision if status and status.tillampad_revision is not none else 'Okänd' }}</strong>
+  </p>
+  {% if not status %}
+  <p class="alert alert-warning">Aktuell status från publiceraren saknas.</p>
+  {% elif status.fel %}
+  <p class="alert alert-warning">Publiceraren rapporterar ett fel. Kontakta drift om felet kvarstår.</p>
+  {% endif %}

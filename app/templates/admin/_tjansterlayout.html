@@ -1,0 +1,31 @@
+{% extends "base.html" %}
+{% block admin_bar %}{% include "admin/_bar.html" %}{% endblock %}
+{% block main_class %}class="tjanster"{% endblock %}
+{% block extra_style %}
+  .tjanster .card { overflow-wrap: anywhere; }
+  .tjanster .card + .card { margin-top: 16px; }
+  .tjanster .card p + p, .tjanster form, .tjanster ul, .tjanster dl { margin-top: 12px; }
+  .tjanster ul { padding-inline-start: 1.2em; }
+  .tjanster li + li { margin-top: 8px; }
+  .tjanster dl {
+    display: grid;
+    grid-template-columns: minmax(0, 8rem) minmax(0, 1fr);
+    gap: 6px 12px;
+    margin-bottom: 16px;
+  }
+  .tjanster dt { font-weight: 600; }
+  .tjanster select {
+    width: 100%;
+    min-height: 44px;
+    padding: 8px 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    font: inherit;
+    color: var(--text);
+    background: var(--white);
+  }
+  @media (pointer: coarse) {
+    .tjanster .btn, .tjanster input[type="text"] { min-height: 44px; }
+    .tjanster .card { padding-inline: 20px; }
+  }
+{% endblock %}

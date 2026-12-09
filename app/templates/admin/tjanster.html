@@ -1,0 +1,52 @@
+{% extends "admin/_tjansterlayout.html" %}
+{% block title %}Tjänster | svky.se{% endblock %}
+
+{% block content %}
+<section class="card">
+  <h1>Tjänster</h1>
+  {% include "admin/_tjanstestatus.html" %}
+  {% if poster %}
+  <ul>
+    {% for post in poster %}
+    <li>
+      <a href="/admin/tjanster/{{ post.id }}">/{{ post.prefix }}</a>
+      {% if post.utkast %}<span>· Utkast</span>{% endif %}
+      {% if post.revision %}<span>· {{ 'Aktivering begärd' if post.aktiv else 'Inaktivering begärd' }}</span>{% endif %}
+    </li>
+    {% endfor %}
+  </ul>
+  {% else %}
+  <p>Inga tjänster än.</p>
+  {% endif %}
+</section>
+
+<section class="card">
+  <h2>Skapa utkast</h2>
+  {% if fel %}<p class="alert alert-error" role="alert">{{ fel }}</p>{% endif %}
+  {% if status and status.mal %}
+  <form method="post" action="/admin/tjanster">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <div class="form-group">
+      <label for="prefix">Prefix</label>
+      <input id="prefix" name="prefix" type="text" maxlength="60" required spellcheck="false"
+             autocapitalize="off" aria-describedby="prefix-hjalp">
+      <p class="hint" id="prefix-hjalp">Skriv namnet som ska stå efter snedstrecket, till exempel dagensord.</p>
+    </div>
+    <div class="form-group">
+      <label for="target_id">Godkänt mål</label>
+      <select id="target_id" name="target_id" required>
+        <option value="">Välj mål</option>
+        {% for mal_id, mal in status.mal | dictsort %}
+        <option value="{{ mal_id }}">{{ mal.namn }} ({{ mal_id }})</option>
+        {% endfor %}
+      </select>
+    </div>
+    <button class="btn btn-primary" type="submit">Spara utkast</button>
+  </form>
+  {% elif status %}
+  <p>Drift har inga godkända mål än.</p>
+  {% else %}
+  <p>Du kan skapa utkast när aktuell status finns igen.</p>
+  {% endif %}
+</section>
+{% endblock %}

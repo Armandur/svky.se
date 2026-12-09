@@ -94,7 +94,7 @@ def test_migration_16_kan_tillkomma_efter_17(client, monkeypatch):
                 "SELECT version FROM schema_version WHERE version >= 16 ORDER BY version"
             )
         ]
-        assert versioner == [16, 17, 18]
+        assert versioner == [16, 17, 18, 19]
 
 
 def test_alla_fasta_toppnivavagar_ar_reserverade():

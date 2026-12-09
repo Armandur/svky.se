@@ -1,0 +1,86 @@
+{% extends "admin/_tjansterlayout.html" %}
+{% block title %}/{{ post.prefix }} | Tjänster | svky.se{% endblock %}
+
+{% block content %}
+<section class="card">
+  <p><a href="/admin/tjanster">Alla tjänster</a></p>
+  <h1>/{{ post.prefix }}</h1>
+  {% include "admin/_tjanstestatus.html" %}
+  {% if status %}
+    {% if status.aktiva_vagar is none %}
+    <p>Det är okänt vilka tjänstevägar Caddy kör.</p>
+    {% else %}
+      {% set aktiva = status.aktiva_vagar|selectattr('service_id', 'equalto', post.id)|list %}
+      {% if aktiva %}<p>Caddy skickar trafiken till <strong>{{ aktiva[0].target_id }}</strong>.</p>
+      {% else %}<p>Caddy har ingen aktiv väg för tjänsten.</p>{% endif %}
+    {% endif %}
+  {% endif %}
+  {% if post.aktiv %}
+  <p><a class="btn btn-secondary" href="/admin/tjanster/{{ post.id }}/forhandsvisa/inaktivera">Inaktivera</a></p>
+  {% endif %}
+</section>
+
+<section class="card">
+  <h2>Utkast</h2>
+  {% if fel %}<p class="alert alert-error" role="alert">{{ fel }}</p>{% endif %}
+  {% if post.utkast %}
+  <p>Valt mål <strong>{{ post.utkast }}</strong></p>
+  <p><a class="btn btn-primary" href="/admin/tjanster/{{ post.id }}/forhandsvisa/aktivera">Förhandsvisa aktivering</a></p>
+  {% else %}
+  <p>Inget sparat utkast.</p>
+  {% endif %}
+  {% if status and status.mal %}
+  <form method="post" action="/admin/tjanster/{{ post.id }}/utkast">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <input type="hidden" name="utkastversion" value="{{ post.utkastversion }}">
+    <div class="form-group">
+      <label for="target_id">Godkänt mål</label>
+      <select id="target_id" name="target_id" required>
+        <option value="">Välj mål</option>
+        {% for mal_id, mal in status.mal | dictsort %}
+        <option value="{{ mal_id }}"{% if mal_id == post.utkast %} selected{% endif %}>{{ mal.namn }} ({{ mal_id }})</option>
+        {% endfor %}
+      </select>
+    </div>
+    <button class="btn btn-secondary" type="submit">Spara utkast</button>
+  </form>
+  {% endif %}
+</section>
+
+<section class="card">
+  <h2>Revisioner</h2>
+  {% if revisioner %}
+  <ul>
+    {% for rad in revisioner %}
+    <li>Revision {{ rad.revision }} · {{ rad.target_id }} · {{ 'Aktiv' if rad.aktiv else 'Inaktiv' }}
+      {% if rad.revision != post.revision %}
+      <a href="/admin/tjanster/{{ post.id }}/forhandsvisa/aterstall?revision={{ rad.revision }}">Återställ revision {{ rad.revision }}</a>
+      {% endif %}
+    </li>
+    {% endfor %}
+  </ul>
+  {% else %}
+  <p>Inga revisioner än.</p>
+  {% endif %}
+</section>
+
+<section class="card">
+  <h2>Auditlogg</h2>
+  {% if audit %}
+  <ul>
+    {% for post in audit %}
+    <li>
+      {{ post.tid|sthlm }} · {{ post.email or 'Tidigare administratör' }} · {{ post.atgard }} · {{ post.utfall }}
+      {% if post.target_id %} · {{ post.target_id }}{% endif %}
+      {% if post.revision %} · Revision {{ post.revision }}{% endif %}
+      {% if post.aktiv is defined %} · {{ 'Aktiv' if post.aktiv else 'Inaktiv' }}{% endif %}
+      {% if post.aterstalld_revision %} · Återställde revision {{ post.aterstalld_revision }}{% endif %}
+      {% if post.orsak %}<div>{{ post.orsak }}</div>{% endif %}
+    </li>
+    {% endfor %}
+  </ul>
+  {% else %}
+  <p>Inga åtgärder än.</p>
+  {% endif %}
+</section>
+{% endblock %}

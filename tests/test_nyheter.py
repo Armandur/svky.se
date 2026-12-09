@@ -171,17 +171,11 @@ def test_om_sidan_slipper_nyheternas_hjalptext(client, admin):
     assert "Senaste nytt" not in text
 
 
-def test_adminbaren_far_bryta_pa_smal_skarm():
-    """Elva länkar i en rad som inte fick brytas gav 1104px innehåll i ett
-    390px fönster - på VARJE admin-sida, inte bara den som råkade lägga
-    till en länk.
-
-    Mätt i browser vid 320, 390, 700 och 1280px på /admin/nyheter,
-    /admin/links och /mina-lankar: ingen horisontell overflow.
-    """
+def test_adminbaren_far_bryta_oavsett_bredd():
+    """Kontrollera grundregeln. Även vid 1280 px kan en ny länk tvinga fram radbyte."""
     css = (
         __import__("pathlib").Path(__file__).resolve().parents[1] / "app/static/style.css"
     ).read_text()
-    mobil = css[css.index("Adminbaren på smal skärm") :]
+    grundstil = css.split(".admin-bar {", 1)[1].split("}", 1)[0]
 
-    assert "flex-wrap: wrap" in mobil
+    assert "flex-wrap: wrap" in grundstil
