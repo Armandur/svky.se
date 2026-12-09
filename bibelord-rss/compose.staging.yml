@@ -1,0 +1,21 @@
+name: svky-staging-bibelord
+services:
+  bibelord-rss:
+    build: .
+    env_file: .env
+    networks: [tjanster, kallnat]
+    volumes:
+      - verses:/data
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    logging:
+      driver: local
+volumes:
+  verses:
+networks:
+  tjanster:
+    external: true
+    name: svky-staging_tjanster
+  kallnat:

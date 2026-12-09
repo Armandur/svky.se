@@ -31,7 +31,7 @@ class FeedTest(unittest.TestCase):
         with patch("feed.build_opener") as opener:
             response = opener.return_value.open.return_value.__enter__.return_value
             response.read.return_value = json.dumps(PAYLOAD).encode()
-            verse = fetch_verse("provnyckel")
+            verse = fetch_verse("")
             self.assertEqual(verse["text"], PAYLOAD["text"])
             self.assertEqual(verse["reference"], "Ps 1:1")
             self.assertEqual(verse["link"], PAYLOAD["links"][0]["link"])
@@ -49,7 +49,7 @@ class FeedTest(unittest.TestCase):
             ):
                 response.read.return_value = json.dumps(payload).encode()
                 with self.subTest(payload=payload), self.assertRaises(ValueError):
-                    fetch_verse("provnyckel")
+                    fetch_verse("")
 
     def test_verse_survives_error_and_restart_and_only_changes_guid_at_verse_change(self):
         verse = {
@@ -58,25 +58,25 @@ class FeedTest(unittest.TestCase):
             "link": PAYLOAD["links"][0]["link"],
         }
         with patch("feed.fetch_verse", return_value=verse) as source:
-            self.feed.refresh("provnyckel")
+            self.feed.refresh("")
             first_xml = self.feed.xml
             self.assertEqual(set(first_xml), {None, "text", "referens"})
             file_before_failure = self.path.read_bytes()
 
             source.side_effect = URLError("Provfel")
             with self.assertLogs(level="WARNING"):
-                self.feed.refresh("provnyckel")
+                self.feed.refresh("")
             self.assertEqual(self.path.read_bytes(), file_before_failure)
             self.assertEqual(self.feed.xml, first_xml)
 
             restarted = Feed(self.path)
             self.assertEqual(restarted.xml, first_xml)
             source.side_effect = None
-            restarted.refresh("provnyckel")
+            restarted.refresh("")
             self.assertEqual(restarted.xml, first_xml)
 
             source.return_value = {**verse, "text": "Nästa bibelord"}
-            restarted.refresh("provnyckel")
+            restarted.refresh("")
             for variant, xml in restarted.xml.items():
                 with self.subTest(variant=variant):
                     first_item = ET.fromstring(first_xml[variant]).find("channel/item")
@@ -86,7 +86,7 @@ class FeedTest(unittest.TestCase):
                         self.assertEqual(item.findtext("description"), "Nästa bibelord")
 
     def test_http_routes(self):
-        with FeedServer(("127.0.0.1", 0), self.feed) as server:
+        with FeedServer(("127.0.0.1", 0), self.feed, "/reserv") as server:
             server_thread = Thread(target=server.serve_forever)
             server_thread.start()
             base_url = f"http://127.0.0.1:{server.server_port}"
@@ -95,7 +95,6 @@ class FeedTest(unittest.TestCase):
                     ("/", 404),
                     ("/verse.json", 404),
                     ("/widget-assets/index.html", 404),
-                    ("/widget", 503),
                     ("/rss.xml", 503),
                     ("/rss.xml?visa=text", 503),
                     ("/rss.xml?visa=referens", 503),
@@ -105,15 +104,23 @@ class FeedTest(unittest.TestCase):
                     self.assertEqual(error.exception.code, code)
                     error.exception.close()
 
+                widget_url = base_url + "/widget"
+                with urlopen(widget_url, timeout=5) as response:
+                    self.assertEqual(response.status, 200)
+                    self.assertIn(
+                        "Bibelordet är inte tillgängligt just nu.", response.read().decode()
+                    )
+                with urlopen(base_url + "/healthz", timeout=5) as response:
+                    self.assertEqual((response.status, response.read()), (200, b"OK\n"))
+
                 verse = {
                     "text": PAYLOAD["text"],
                     "reference": "Ps 1:1",
                     "link": PAYLOAD["links"][0]["link"],
                 }
                 with patch("feed.fetch_verse", return_value=verse):
-                    self.feed.refresh("provnyckel")
+                    self.feed.refresh("")
 
-                widget_url = base_url + "/widget"
                 with urlopen(widget_url, timeout=5) as response:
                     self.assertEqual(response.headers.get_content_type(), "text/html")
                     self.assertEqual(response.headers["Cache-Control"], "no-store")
@@ -121,6 +128,19 @@ class FeedTest(unittest.TestCase):
                 self.assertIn(b"<blockquote>Frid &amp; gl", html)
                 self.assertIn(b"&lt;br&gt;\nf", html)
                 self.assertIn(b"<figcaption>Ps 1:1</figcaption>", html)
+                self.assertIn(b'href="/reserv/widget-assets/widget.css?', html)
+                for header, prefix in (
+                    ("/bibelord", b"/bibelord"),
+                    ("/andraord", b"/andraord"),
+                    ("//annan.example", b"/reserv"),
+                    ('/fel"><script>', b"/reserv"),
+                ):
+                    with self.subTest(header=header):
+                        request = Request(widget_url, headers={"X-Forwarded-Prefix": header})
+                        with urlopen(request, timeout=5) as response:
+                            body = response.read()
+                        self.assertIn(b'src="' + prefix + b"/widget-assets/widget.js?", body)
+                        self.assertIn(b'data-revision-url="' + prefix + b'/widget/revision"', body)
                 with urlopen(widget_url + "/revision", timeout=5) as response:
                     self.assertEqual(response.headers["Cache-Control"], "no-store")
                     revision = response.read()
@@ -182,7 +202,7 @@ class FeedTest(unittest.TestCase):
                         self.assertEqual(response.read(), self.feed.xml[None])
 
                 with patch("feed.fetch_verse", return_value={**verse, "text": "Nästa bibelord"}):
-                    self.feed.refresh("provnyckel")
+                    self.feed.refresh("")
                 with urlopen(widget_url + "/revision", timeout=5) as response:
                     self.assertNotEqual(response.read(), revision)
             finally:

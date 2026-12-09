@@ -103,7 +103,7 @@ def _policy(origin: str, prefix: str) -> str:
     )
 
 
-def _publik_vag(extern: str, intern: str, mal: Mal, policy: str, cors: bool) -> dict:
+def _publik_vag(extern: str, intern: str, mal: Mal, policy: str, cors: bool, prefix: str) -> dict:
     rubriker = {
         "Content-Security-Policy": [policy],
         "Referrer-Policy": ["no-referrer"],
@@ -123,6 +123,7 @@ def _publik_vag(extern: str, intern: str, mal: Mal, policy: str, cors: bool) -> 
                 "transport": {"protocol": "http", "response_header_timeout": "5s"},
                 "headers": {
                     "request": {
+                        "set": {"X-Forwarded-Prefix": [prefix]},
                         "delete": [
                             "Cookie",
                             "Authorization",
@@ -170,6 +171,7 @@ def bygg_config(bas: dict, origin: str, vagar: tuple[Tjanstevag, ...], mal: dict
                 valt_mal,
                 policy,
                 publik in valt_mal.cors,
+                prefix,
             )
             for publik, omskrivning in sorted(valt_mal.publika_vagar.items())
         ]

@@ -3,10 +3,11 @@
 
   var config = document.getElementById("screen-refresh");
   var loadedRevision = config.getAttribute("data-revision");
+  var revisionUrl = config.getAttribute("data-revision-url");
 
   function checkRevision() {
     var request = new XMLHttpRequest();
-    request.open("GET", "/widget/revision", true);
+    request.open("GET", revisionUrl, true);
     request.timeout = 10000;
     request.onloadend = function () {
       var revision = request.responseText;

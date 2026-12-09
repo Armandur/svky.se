@@ -23,6 +23,7 @@ SOURCE_PAGE = "https://www.svenskakyrkan.se/bibeln/dagens-bibelord"
 API_URL = "https://www.svenskakyrkan.se/webapi/api-v3/bibleword"
 FEED_PATH = "/rss.xml"
 FEED_VARIANTS = (None, "text", "referens")
+PUBLIC_PREFIX = re.compile(r"/[a-z0-9][a-z0-9-]{0,59}")
 POLL_SECONDS = 30 * 60
 MAX_RESPONSE_BYTES = 64 * 1024
 INVALID_XML = re.compile(r"[^\x09\x0a\x0d\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]")
@@ -175,8 +176,11 @@ class Feed:
 
 
 class FeedServer(ThreadingHTTPServer):
-    def __init__(self, address, feed):
+    def __init__(self, address, feed, public_prefix=""):
+        if public_prefix and not PUBLIC_PREFIX.fullmatch(public_prefix):
+            raise ValueError("Ange ett giltigt publikt prefix för Bibelord.")
         self.feed = feed
+        self.public_prefix = public_prefix
         super().__init__(address, FeedHandler)
 
     def get_request(self):
@@ -201,6 +205,8 @@ class FeedHandler(BaseHTTPRequestHandler):
             self.send_feed(query, include_body)
         elif path == "/widget":
             self.send_widget(include_body)
+        elif path == "/healthz":
+            self.send_document(b"OK\n", "text/plain; charset=utf-8", include_body, cache="no-store")
         elif path == "/widget/revision":
             revision = widget_revision(self.server.feed.entry).encode("ascii")
             self.send_document(
@@ -231,12 +237,19 @@ class FeedHandler(BaseHTTPRequestHandler):
 
     def send_widget(self, include_body):
         entry = self.server.feed.entry
+        forwarded_prefix = self.headers.get("X-Forwarded-Prefix", "")
+        prefix = (
+            forwarded_prefix
+            if PUBLIC_PREFIX.fullmatch(forwarded_prefix)
+            else self.server.public_prefix
+        )
         if entry is None:
             verse, reference = "Bibelordet är inte tillgängligt just nu.", ""
         else:
             verse = VERSE_LINE_BREAK.sub("\n", entry["verse"]["text"])
             reference = entry["verse"]["reference"]
         html = WIDGET_TEMPLATE.substitute(
+            prefix=prefix,
             verse=escape(verse, quote=False),
             reference=escape(reference, quote=False),
             build=WIDGET_BUILD,
@@ -246,14 +259,11 @@ class FeedHandler(BaseHTTPRequestHandler):
             html,
             "text/html; charset=utf-8",
             include_body,
-            status=HTTPStatus.SERVICE_UNAVAILABLE if entry is None else HTTPStatus.OK,
             cache="no-store",
         )
 
-    def send_document(
-        self, body, content_type, include_body, *, status=HTTPStatus.OK, cache="public, max-age=300"
-    ):
-        self.send_response(status)
+    def send_document(self, body, content_type, include_body, *, cache="public, max-age=300"):
+        self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", content_type)
         self.send_header("Cache-Control", cache)
         if content_type.startswith("text/html"):
@@ -270,10 +280,12 @@ def main():
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     api_key = os.environ.get("SVK_WEBAPI_KEY")
     if not api_key:
-        raise SystemExit("Miljövariabeln SVK_WEBAPI_KEY saknas.")
+        logging.warning("SVK_WEBAPI_KEY saknas. Bibelord uppdateras inte.")
     feed = Feed(Path("/data/verse.json"))
-    with FeedServer(("0.0.0.0", 8080), feed) as server:
-        Thread(target=feed.poll, args=(api_key,), daemon=True).start()
+    public_prefix = os.environ.get("BIBELORD_PUBLIC_PREFIX", "")
+    with FeedServer(("0.0.0.0", 8080), feed, public_prefix) as server:
+        if api_key:
+            Thread(target=feed.poll, args=(api_key,), daemon=True).start()
         server.serve_forever()
 
 

@@ -6,6 +6,7 @@ import subprocess
 import time
 import uuid
 from pathlib import Path
+from xml.etree import ElementTree as ET
 
 import pytest
 
@@ -33,6 +34,32 @@ _MAL = {
     },
     "cors": ["/font.woff2", "/revision"],
 }
+_BIBELORD_VAGAR = {
+    "/": "/widget",
+    "/rss.xml": "/rss.xml",
+    "/widget/revision": "/widget/revision",
+}
+for filnamn in (
+    "widget.css",
+    "widget.js",
+    "screen-refresh.js",
+    "Spectral-Regular.ttf",
+    "Spectral-Italic.ttf",
+    "OFL.txt",
+):
+    _BIBELORD_VAGAR[f"/widget-assets/{filnamn}"] = f"/widget-assets/{filnamn}"
+_BIBELORD = {
+    "namn": "Dagens bibelord",
+    "vard": "bibelord-rss",
+    "port": 8080,
+    "halsovag": "/healthz",
+    "publika_vagar": _BIBELORD_VAGAR,
+    "cors": [
+        "/widget/revision",
+        "/widget-assets/Spectral-Regular.ttf",
+        "/widget-assets/Spectral-Italic.ttf",
+    ],
+}
 
 
 def _vanta(las, villkor, sekunder=45):
@@ -50,7 +77,7 @@ def _vanta(las, villkor, sekunder=45):
 
 
 class Stack:
-    def __init__(self, tmp_path):
+    def __init__(self, tmp_path, bibelord=False):
         self.namn = f"svky-tjansteprov-{uuid.uuid4().hex[:8]}"
         self.port = int(subprocess.check_output(["svc", "port"], text=True).strip())
         self.origin = f"http://127.0.0.1:{self.port}"
@@ -60,7 +87,11 @@ class Stack:
         self.register.mkdir()
         self.databas = self.data / "links.db"
         self.malfil = self.register / "mal.json"
-        self.malfil.write_text(json.dumps({"stubb": _MAL}))
+        mal = {"stubb": _MAL}
+        if bibelord:
+            mal["bibelord-rss"] = _BIBELORD
+            (tmp_path / "kalla").mkdir(mode=0o755)
+        self.malfil.write_text(json.dumps(mal))
         self.env = {
             **os.environ,
             "BASE_URL": self.origin,
@@ -119,8 +150,12 @@ class Stack:
 
 
 @pytest.fixture
-def stack(tmp_path):
-    stack = Stack(tmp_path)
+def stack(tmp_path, request):
+    bibelord = getattr(request, "param", False)
+    stack = Stack(tmp_path, bibelord=bibelord)
+    targets = ["svky", "caddy-tjanster", "publicerare", "stubb"]
+    if bibelord:
+        targets.append("bibelord-rss")
     registrerad = False
     try:
         stack.compose(
@@ -129,10 +164,7 @@ def stack(tmp_path):
             "never",
             "--build",
             "-d",
-            "svky",
-            "caddy-tjanster",
-            "publicerare",
-            "stubb",
+            *targets,
         )
         _vanta(lambda: stack.get("/healthz"), lambda svar: svar[0] == 200)
         container = stack.compose("ps", "-q", "caddy-tjanster").stdout.strip()
@@ -319,3 +351,120 @@ publicerare.main()
     assert status["onskad_revision"] == 2
     assert status["tillampad_revision"] == 1
     assert status["fel"] == ["Planerat provfel efter laddning."]
+
+
+@pytest.mark.skipif(
+    not os.getenv("SVKY_TJANSTEPROXY_WEBBLASARE"), reason="Provar admin och widget i Chromium"
+)
+@pytest.mark.parametrize("stack", [True], indirect=True)
+def test_bibelord_fran_admin_genom_caddy(stack, tmp_path):
+    maladress = "https://www.svenskakyrkan.se/"
+    with sqlite3.connect(stack.databas) as db:
+        admin_id = db.execute(
+            "INSERT INTO users (email, is_admin) VALUES ('prov@svenskakyrkan.se', 1)"
+        ).lastrowid
+        db.execute(
+            "INSERT INTO links(code, target_url, status) VALUES ('bibelordextra', ?, 1)",
+            (maladress,),
+        )
+    cookie = stack.compose(
+        "exec",
+        "-T",
+        "svky",
+        "python",
+        "-c",
+        "import sys; from app.auth import create_session_cookie; "
+        "print(create_session_cookie(int(sys.argv[1])))",
+        str(admin_id),
+    ).stdout.strip()
+
+    def webblasare(steg, *argument):
+        subprocess.run(
+            [
+                os.environ["SVKY_TJANSTEPROXY_WEBBLASARE"],
+                "tests/tjansteproxy/bibelord_webblasare.py",
+                stack.origin,
+                cookie,
+                steg,
+                *argument,
+            ],
+            cwd=_ROT,
+            check=True,
+            timeout=60,
+        )
+
+    def grannlank():
+        kod, headers, _ = stack.get("/bibelordextra")
+        assert (kod, headers.get("location")) == (302, maladress)
+
+    def revision(nummer):
+        return _vanta(stack.status, lambda status: status["tillampad_revision"] == nummer)
+
+    _vanta(stack.status, lambda status: status["mal"]["bibelord-rss"]["frisk"])
+    grannlank()
+    webblasare("publicera")
+    revision(3)
+    grannlank()
+    assert b'<p id="vers">Provvers</p>' in stack.get("/tjansteprov")[2]
+
+    kod, headers, body = stack.get("/bibelord", {"X-Forwarded-Prefix": "/forfalskat"})
+    assert kod == 200 and "location" not in headers
+    assert "Bibelordet är inte tillgängligt just nu." in body.decode()
+    assert b'data-revision-url="/bibelord/widget/revision"' in body
+    assert stack.get("/bibelord/rss.xml")[0] == 503
+    assert stack.get("/bibelord/healthz")[0] == 404
+    container_id = stack.compose("ps", "-q", "bibelord-rss").stdout.strip()
+
+    def provkalla(fil, text, referens):
+        fil.write_text(
+            json.dumps(
+                {
+                    "text": text,
+                    "links": [
+                        {"link_text": referens, "link": "https://www.bibeln.se/bibel/PSA.1.1"}
+                    ],
+                }
+            )
+        )
+
+    kalla = tmp_path / "kalla/bibelord.json"
+    nasta = tmp_path / "kalla/nasta.json"
+    provkalla(kalla, "Första provversen\nAndra raden", "Prov 1:1")
+    provkalla(nasta, "Nästa provvers", "Prov 2:2")
+    _vanta(lambda: stack.get("/bibelord/rss.xml"), lambda svar: svar[0] == 200)
+    guid = None
+    for query, text in (
+        ("", "Första provversen<br>Andra raden<br>Prov 1:1"),
+        ("?visa=text", "Första provversen<br>Andra raden"),
+        ("?visa=referens", "Prov 1:1"),
+    ):
+        kod, headers, body = stack.get("/bibelord/rss.xml" + query)
+        assert kod == 200 and headers["content-type"] == "application/rss+xml; charset=utf-8"
+        item = ET.fromstring(body).find("channel/item")
+        assert item.findtext("description") == text
+        if not query:
+            guid = item.findtext("guid")
+    webblasare("versbyte", str(kalla), str(nasta))
+    assert stack.compose("ps", "-q", "bibelord-rss").stdout.strip() == container_id
+    rss = ET.fromstring(stack.get("/bibelord/rss.xml")[2])
+    assert rss.findtext("channel/item/guid") != guid
+    grannlank()
+
+    stack.compose("stop", "bibelord-rss")
+    _vanta(stack.status, lambda status: not status["mal"]["bibelord-rss"]["frisk"])
+    assert stack.get("/bibelord")[0] == 502
+    grannlank()
+    assert stack.get("/tjansteprov")[0] == 200
+    webblasare("inaktivera")
+    revision(4)
+    assert stack.get("/bibelord")[0] == 404
+    grannlank()
+    kalla.unlink()
+    stack.compose("start", "bibelord-rss")
+    _vanta(stack.status, lambda status: status["mal"]["bibelord-rss"]["frisk"])
+    webblasare("aterstall")
+    revision(5)
+    kod, _, body = stack.get("/bibelord")
+    assert kod == 200 and "Nästa provvers" in body.decode()
+    assert stack.get("/andraord")[0] == stack.get("/tjansteprov")[0] == 200
+    grannlank()
