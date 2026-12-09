@@ -1,8 +1,34 @@
-# Tjänstevägar i staging
+# Tjänstevägar i produktion och staging
 
-Produktions-Caddy fortsätter skicka trafiken till kortlänksappen. Staging har en egen Caddy i Compose-profilen `tjansteproxy`.
+Produktions-Caddy tar emot HTTPS för `svky.se` och `www.svky.se`.
+Publiceraren lägger tjänstevägarna under `svky.se`, före kortlänksappens proxy.
+`www.svky.se` ger 301 till `https://svky.se` med samma sökväg och frågesträng.
+Caddys automatiska omdirigering från HTTP till HTTPS gäller för båda värdarna.
+
+Staging har en egen Caddy i Compose-profilen `tjansteproxy`.
 Tailscale Serve terminerar TLS. Caddy tar emot trafik från värdens loopbackport och skickar övriga vägar till kortlänksappen.
 Stagingens apphälsa och Mailpit behåller sina befintliga loopbackportar.
+
+## Kontrollera produktionens Caddy före byte
+
+Kontrollera att den körande Caddy-containern har Compose-etiketten
+`com.docker.compose.project=svk-short`. Repot utgår från katalogen `~/svk-short`.
+Kontrollera att `/data` använder volymen `svk-short_caddy_data` och att
+`/config` använder `svk-short_caddy_config`.
+`/data` innehåller befintliga certifikat, privata nycklar och ACME-konton.
+Kör `caddy version` i den körande containern. Stoppa förberedelsen vid avvikande
+projekt eller monteringar, eller om den körande versionen är nyare än 2.11.4.
+
+Produktions-Caddy och publiceraren läser samma `Caddyfile` och använder Caddy 2.11.4 med samma digest.
+De är de enda containrarna som delar admin-socketen. Socketen har rättighet `0600`.
+Produktionspubliceraren läser `./data` via en skrivskyddad montering. Appen håller SQLite WAL-filerna öppna.
+Publiceraren läser mål från `${SVKY_PROD_TARGETS_DIR:-./tjanstemal}/mal.json`.
+För första starten förbereder drift en egen registerkatalog med `{}` i `mal.json`.
+Produktionsprojektet äger målnätet `svk-short_tjanster` och separata volymer för socket, journal och status.
+Appen ligger på appnätet. Den läser statusvolymen med skrivskydd.
+
+När Caddy skriver om `X-Forwarded-For` använder den adressen från klientens anslutning.
+Publiceraren använder `https://svky.se` i tjänsternas CSP.
 
 ## Förbered staging
 
@@ -98,12 +124,14 @@ Auditloggen visar vem som begärde ändringen, när den begärdes och om appen t
 
 Vid start laddar Caddy grundkonfigurationen. Publiceraren läser journalen och tar bort återkallade mål ur reservkonfigurationen.
 Den jämför därefter reservkonfigurationen med vad Caddy kör. Sedan läser den hela önskade revisionen i en SQLite-transaktion.
-Publiceraren kör `caddy validate`, laddar hela konfigurationen och läser tillbaka den. Vid fel återställer den föregående bekräftade konfiguration.
+Vid ändring kör publiceraren `caddy validate`, laddar hela konfigurationen och läser tillbaka den.
+Caddy behåller föregående konfiguration vid en avvisad laddning.
+Om bekräftelsen brister försöker publiceraren återställa den föregående kända konfigurationen.
 En tjänst som tappar hälsan får egen felstatus. Kortlänksappen ska fortsätta svara.
 
 ## Lokalt prov
 
-Använd den lokala appimagen `ghcr.io/armandur/svky.se:latest` och den cachade Caddy-imagen.
+Använd den lokala appimagen `ghcr.io/armandur/svky.se:latest` och cacha Compose-filernas låsta Caddy-image.
 Provet använder appkoden från arbetsytan och en ny SQLite-databas. Det hämtar en ledig lokal port med `svc`.
 
 ```sh
@@ -111,6 +139,9 @@ SVKY_TJANSTEPROXY_PROV=1 .venv/bin/python -m pytest -q tests/test_tjansteproxy*.
 ```
 
 Sätt även `SVKY_TJANSTEPROXY_WEBBLASARE=$HOME/.local/share/shot-venv/bin/python` för Chromium-provet.
+
+Produktionsprovet använder en lokal CA och separata provvolymer. Det jämför TLS-värdarna och lagringen före och efter laddning.
+Provet använder ett stagingprojekt samtidigt för att kontrollera att miljöernas status och tjänstevägar hålls isär.
 
 ### Bibelord i lokal Compose
 

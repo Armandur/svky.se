@@ -151,6 +151,8 @@ class Publicerare:
         register: Path,
         journal: Path,
         statusfil: Path,
+        *,
+        vard: str | None,
     ):
         self.caddy = caddy
         self.bas = bas
@@ -159,9 +161,10 @@ class Publicerare:
         self.register = register
         self.journal = journal
         self.statusfil = statusfil
+        self.vard = vard
 
     def _config(self, tillampad: Tillampad, mal: dict[str, Mal]) -> dict:
-        return bygg_config(self.bas, self.origin, tillampad.vagar, mal)
+        return bygg_config(self.bas, self.origin, tillampad.vagar, mal, vard=self.vard)
 
     def _ladda_och_spara(self, config: dict, aktiv: dict, tillampad: Tillampad) -> None:
         if config != aktiv:
@@ -208,7 +211,7 @@ class Publicerare:
                 vagar = las_vagar(raw)
                 kontrollera_reservationer(db, vagar)
             if not fel:
-                config = bygg_config(self.bas, self.origin, vagar, mal)
+                config = bygg_config(self.bas, self.origin, vagar, mal, vard=self.vard)
                 kandidat = Tillampad.fran_revision(revision, vagar, mal)
                 if kandidat != senaste or config != reserv:
                     self._ladda_och_spara(config, reserv, kandidat)
@@ -258,7 +261,7 @@ def main() -> None:
                 "caddy",
                 "adapt",
                 "--config",
-                "/etc/caddy/Caddyfile.staging",
+                "/etc/caddy/Caddyfile",
                 "--adapter",
                 "caddyfile",
             ],
@@ -267,7 +270,8 @@ def main() -> None:
         )
     )
     origin = os.environ["TJANS_PUBLIC_ORIGIN"]
-    bygg_config(bas, origin, (), {})
+    vard = os.environ["TJANS_CADDY_VARD"] or None
+    bygg_config(bas, origin, (), {}, vard=vard)
     arbetsyta = Path("/var/lib/svky-publisher")
     with (arbetsyta / "publicerare.lock").open("a") as las:
         fcntl.flock(las, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -279,6 +283,7 @@ def main() -> None:
             Path("/mal/mal.json"),
             arbetsyta / "senaste.json",
             Path("/status/status.json"),
+            vard=vard,
         )
         while True:
             status = publicerare.stam_av()

@@ -11,7 +11,7 @@ from app.tjansterevision import MAL_ID, Tjanstevag
 _VAG = re.compile(r"(?:/[a-zA-Z0-9_-][a-zA-Z0-9._-]*)+")
 _ORIGIN = re.compile(r"https?://[a-zA-Z0-9.-]+(?::[0-9]{1,5})?")
 _INTERNA = {"admin", "healthz", "internal", "metrics"}
-_DRIFTVARDAR = {"caddy-tjanster", "localhost", "mailpit", "publicerare", "svky"}
+_DRIFTVARDAR = {"caddy", "caddy-tjanster", "localhost", "mailpit", "publicerare", "svky"}
 _SVARSHUVUDEN = [
     "Set-Cookie",
     "Clear-Site-Data",
@@ -155,11 +155,50 @@ def _publik_vag(extern: str, intern: str, mal: Mal, policy: str, cors: bool, pre
     }
 
 
-def bygg_config(bas: dict, origin: str, vagar: tuple[Tjanstevag, ...], mal: dict[str, Mal]) -> dict:
+def _appens_proxyindex(regler: list[dict]) -> list[int]:
+    return [
+        index
+        for index, regel in enumerate(regler)
+        if not regel.get("match")
+        for hanterare in regel.get("handle", [])
+        if hanterare.get("handler") == "reverse_proxy"
+        and hanterare.get("upstreams") == [{"dial": "svky:8000"}]
+    ]
+
+
+def _plats_fore_appproxy(config: dict, vard: str | None) -> tuple[list[dict], int]:
+    servrar = config["apps"]["http"]["servers"]
+    serverregler = [server.get("routes", []) for server in servrar.values()]
+    if vard is None:
+        # Staging tar emot trafik från Tailscale Serve utan en värdmatchning.
+        kandidater = serverregler
+    else:
+        matchningar = [
+            regel
+            for regler in serverregler
+            for regel in regler
+            if any(vard in match.get("host", []) for match in regel.get("match", []))
+        ]
+        if len(matchningar) != 1 or matchningar[0]["match"] != [{"host": [vard]}]:
+            raise ValueError(f"Caddy behöver en entydig värdmatchning för {vard}.")
+        hanterare = matchningar[0].get("handle", [])
+        if len(hanterare) != 1 or hanterare[0].get("handler") != "subroute":
+            raise ValueError(f"Caddy behöver en entydig väg under {vard}.")
+        kandidater = [hanterare[0].get("routes", [])]
+
+    platser = [(regler, index) for regler in kandidater for index in _appens_proxyindex(regler)]
+    if len(platser) != 1:
+        raise ValueError("Caddy behöver en entydig väg till kortlänksappens proxy.")
+    return platser[0]
+
+
+def bygg_config(
+    bas: dict, origin: str, vagar: tuple[Tjanstevag, ...], mal: dict[str, Mal], *, vard: str | None
+) -> dict:
     if not _ORIGIN.fullmatch(origin):
         raise ValueError("Publikt ursprung behöver ett fast värdnamn med http eller https.")
     config = deepcopy(bas)
-    regler = config["apps"]["http"]["servers"]["srv0"]["routes"]
+    regler, index = _plats_fore_appproxy(config, vard)
     tjanster = []
     for vag in vagar:
         if vag.target_id not in mal:
@@ -186,5 +225,5 @@ def bygg_config(bas: dict, origin: str, vagar: tuple[Tjanstevag, ...], mal: dict
                 "terminal": True,
             }
         )
-    regler[:0] = tjanster
+    regler[index:index] = tjanster
     return config

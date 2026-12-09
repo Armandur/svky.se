@@ -12,9 +12,10 @@ from app.main import app
 from app.namnkatalog import reservera_tjanstenamn
 from app.tjansterevision import Tjanstevag, las_onskad_revision, spara_onskad_revision
 from drift.tjansteproxy.publicerare import Publicerare
-from drift.tjansteproxy.regler import las_malregister
+from drift.tjansteproxy.regler import bygg_config, las_malregister, tolka_malregister
 
-_BAS = {"apps": {"http": {"servers": {"srv0": {"routes": []}}}}}
+_APPPROXY = {"handle": [{"handler": "reverse_proxy", "upstreams": [{"dial": "svky:8000"}]}]}
+_BAS = {"apps": {"http": {"servers": {"staging": {"routes": [_APPPROXY]}}}}}
 _MAL = {
     "namn": "Testmål",
     "vard": "stubb",
@@ -58,7 +59,111 @@ def publicerare(client, tmp_path, monkeypatch):
         register,
         tmp_path / "journal.json",
         tmp_path / "status.json",
+        vard=None,
     )
+
+
+@pytest.fixture
+def prodkonfig():
+    www = {
+        "match": [{"host": ["www.svky.se"]}],
+        "handle": [{"handler": "static_response", "status_code": 301}],
+    }
+    svky = {
+        "match": [{"host": ["svky.se"]}],
+        "handle": [{"handler": "subroute", "routes": [deepcopy(_APPPROXY)]}],
+        "terminal": True,
+    }
+    regler = [www, svky]
+    bas = {"apps": {"http": {"servers": {"annan": {"routes": []}, "https": {"routes": regler}}}}}
+    return bas, regler
+
+
+def test_generatorn_lagger_vagar_bara_i_huvudvardens_subroute(prodkonfig):
+    bas, regler = prodkonfig
+    ursprunglig = deepcopy(bas)
+    origin = "https://svky.se"
+    assert bygg_config(bas, origin, (), {}, vard="svky.se") == bas
+
+    vag = Tjanstevag(1, "bibelord", "stubb")
+    config = bygg_config(bas, origin, (vag,), tolka_malregister({"stubb": _MAL}), vard="svky.se")
+    servrar = config["apps"]["http"]["servers"]
+    assert servrar["annan"]["routes"] == []
+    www, svky = servrar["https"]["routes"]
+    assert www == regler[0]
+    assert svky["match"] == [{"host": ["svky.se"]}]
+    tjanst, app = svky["handle"][0]["routes"]
+    assert tjanst["match"] == [{"path": ["/bibelord", "/bibelord/*"]}]
+    assert app == _APPPROXY
+    assert bas == ursprunglig
+
+
+@pytest.mark.parametrize("avvikelse", ["saknas", "dubblerad", "delad", "villkorlig"])
+def test_generatorn_avvisar_otydlig_vardmatchning(prodkonfig, avvikelse):
+    bas, regler = prodkonfig
+    if avvikelse == "saknas":
+        regler.pop()
+    elif avvikelse == "dubblerad":
+        regler.append(deepcopy(regler[-1]))
+    elif avvikelse == "delad":
+        regler[-1]["match"][0]["host"].append("www.svky.se")
+    else:
+        regler[-1]["match"].append({"path": ["/"]})
+    with pytest.raises(ValueError, match="entydig värdmatchning"):
+        bygg_config(bas, "https://svky.se", (), {}, vard="svky.se")
+
+
+@pytest.mark.parametrize("antal_proxyer", [0, 2])
+def test_generatorn_kraver_entydig_appproxy(prodkonfig, antal_proxyer):
+    bas, regler = prodkonfig
+    regler[-1]["handle"][0]["routes"] = [deepcopy(_APPPROXY) for _ in range(antal_proxyer)]
+    with pytest.raises(ValueError, match="entydig väg till kortlänksappens proxy"):
+        bygg_config(bas, "https://svky.se", (), {}, vard="svky.se")
+
+
+def test_tom_och_oforandrad_revision_laddar_inte_om(publicerare):
+    assert publicerare.stam_av()["tillampad_revision"] == 0
+    assert publicerare.caddy.laddningar == []
+    _revision(0, Tjanstevag(1, "bibelord", "primar"))
+    assert publicerare.stam_av()["tillampad_revision"] == 1
+    assert publicerare.stam_av()["tillampad_revision"] == 1
+    assert len(publicerare.caddy.laddningar) == 1
+    _revision(1)
+    assert publicerare.stam_av()["tillampad_revision"] == 2
+    assert publicerare.caddy.laddningar[-1] == _BAS
+
+
+def test_avvisad_laddning_bevarar_revisionen(publicerare, monkeypatch):
+    _revision(0, Tjanstevag(1, "bibelord", "primar"))
+    assert publicerare.stam_av()["tillampad_revision"] == 1
+    forra = publicerare.caddy.config
+    _revision(1, Tjanstevag(2, "annat", "sekundar"))
+
+    def avvisa(config):
+        raise RuntimeError("Caddy svarade HTTP 400.")
+
+    monkeypatch.setattr(publicerare.caddy, "ladda", avvisa)
+    status = publicerare.stam_av()
+    assert status["onskad_revision"] == 2
+    assert status["tillampad_revision"] == 1
+    assert status["fel"] == ["Caddy svarade HTTP 400."]
+    assert publicerare.caddy.config == forra
+    assert json.loads(publicerare.journal.read_text())["revision"] == 1
+
+
+def test_socketfel_ger_okand_aktiv_revision(publicerare, monkeypatch):
+    _revision(0, Tjanstevag(1, "bibelord", "primar"))
+    assert publicerare.stam_av()["tillampad_revision"] == 1
+
+    def avbruten():
+        raise ConnectionRefusedError()
+
+    monkeypatch.setattr(publicerare.caddy, "aktiv", avbruten)
+    status = publicerare.stam_av()
+    assert status["tillampad_revision"] is None
+    assert status["aktiva_vagar"] is None
+    assert status["fel"]
+    assert json.loads(publicerare.journal.read_text())["revision"] == 1
 
 
 def test_staging_haller_wal_filer_oppna_for_skrivskyddad_lasare(tmp_path, monkeypatch):
