@@ -24,7 +24,7 @@ cd "$ARBETSKATALOG"
 
 # Ett jobb åt gången. Timern kan fyra medan föregående körning väntar på
 # health, och två samtidiga byten av samma stack är inget att felsöka.
-exec 9>"/tmp/svky-uppdatera-staging.las"
+exec 9>"${SVKY_STAGING_LASFIL:-/tmp/svky-uppdatera-staging.las}"
 if ! flock -n 9; then
     echo "En körning pågår redan, hoppar över."
     exit 0

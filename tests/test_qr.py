@@ -17,6 +17,15 @@ from app import qr
 from app.database import get_db
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _begransa_opencv_tradar():
+    # Varje xdist-process kör egna QR-prov.
+    tidigare = cv2.getNumThreads()
+    cv2.setNumThreads(1)
+    yield
+    cv2.setNumThreads(tidigare)
+
+
 def _avkoda(png: bytes) -> str:
     arr = cv2.imdecode(np.frombuffer(png, np.uint8), cv2.IMREAD_COLOR)
     text, *_ = cv2.QRCodeDetector().detectAndDecode(arr)
@@ -501,8 +510,15 @@ def _zxing(png: bytes) -> str | None:
     return traff.text if traff else None
 
 
+_KODMONSTER = ("svky-test-", "abcdefghij", "x1y2z3w4v5", "aaaaaaaaaa")
+
+
 @pytest.mark.parametrize("symbol", sorted(qr.SYMBOLER))
-def test_alla_kodlangder_avkodas_med_symbol(symbol):
+@pytest.mark.parametrize(
+    ("langd", "monster"),
+    [(langd, _KODMONSTER[langd % len(_KODMONSTER)]) for langd in range(2, 61)],
+)
+def test_alla_kodlangder_avkodas_med_symbol(symbol, langd, monster):
     """Hela spannet validate_code släpper igenom, inte bara en exempelkod.
 
     Kortkoden får vara 2 till 60 tecken, och matrisen växer i steg. Skölden
@@ -510,16 +526,9 @@ def test_alla_kodlangder_avkodas_med_symbol(symbol):
     moduler i olika versioner, och utfallet visade sig bero på innehållet
     och inte bara på längden.
     """
-    monster = ("svky-test-", "abcdefghij", "x1y2z3w4v5", "aaaaaaaaaa")
+    adress = qr.lankadress((monster * 7)[:langd])
 
-    # Ett mönster per längd, roterat. Alla längder och alla mönster täcks,
-    # men provet tar en fjärdedel av tiden - fyra mönster per längd tog en
-    # minut och gjorde sviten tre gånger långsammare.
-    for n in range(2, 61):
-        m = monster[n % len(monster)]
-        adress = qr.lankadress((m * 7)[:n])
-
-        assert _zxing(qr.png(adress, symbol=symbol)) == adress, f"{n} tecken, mönster {m!r}"
+    assert _zxing(qr.png(adress, symbol=symbol)) == adress
 
 
 def test_okand_tabell_avvisas():
