@@ -88,6 +88,27 @@ def test_nyare_bygge_sager_vad_som_hander_harnast(tmp_path):
     assert "Staginguppdateraren hämtar det inom fem minuter" in html
 
 
+@pytest.mark.parametrize(("exitkod", "sparat", "vantat"), [
+    ("42", "", "Utcheckningen ligger efter imagen. Kör Hämta driftkod."),
+    ("43", "43\nBygget för 12ab34cd (Ny driftkod & tjänster) är inte klart. Vänta, timern försöker igen.\n",
+     "Bygget för 12ab34cd (Ny driftkod &amp; tjänster) är inte klart. Vänta, timern försöker igen."),
+    ("44", "", "Imagen saknar en giltig OCI-revision."),
+    ("45", "", "Kunde inte läsa imagens OCI-revision."),
+    ("47", "43\nStale besked\n", "Kunde inte läsa imagens OCI-revision på grund av nätfel."),
+])
+def test_stagingens_revisionsbesked_visas_i_sidan_och_i_jobbet(tmp_path, exitkod, sparat, vantat):
+    fil = _skriv(tmp_path, uppdaterare={"resultat": "exit-code", "exitkod": exitkod},
+                 senaste_bygge="ghcr.io/x@sha256:" + "c" * 64)
+    yta = _ladda_yta(fil)
+    yta.STEGKATALOG = tmp_path
+    if sparat:
+        (tmp_path / "staging-revision.txt").write_text(sparat)
+    html = yta.fragment()
+    assert f'<p class="varning">{vantat}' in html
+    assert f'data-stagingbesked="{vantat}' in html
+    assert "Staginguppdateraren hämtar det inom fem minuter" not in html
+
+
 # Utan regeln blir flex-basis "auto", vilket kan bryta mellan label och knapp.
 def test_promoteringslabeln_tar_en_medveten_egen_rad():
     kod = (REPOROT / "drift/svky-driftyta.py").read_text()

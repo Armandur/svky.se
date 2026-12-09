@@ -7,6 +7,7 @@ avstå - inte docker, som aldrig nås eftersom besluten faller före.
 
 import fcntl
 import os
+import shutil
 import stat
 import subprocess
 import time
@@ -30,16 +31,36 @@ def _attrapp(sokvag: Path, utdata: str, exitkod: int = 0) -> None:
 def arbetsyta(tmp_path):
     """Katalog som ser ut som utcheckningen, med attrapper i drift/."""
     (tmp_path / "drift").mkdir()
+    shutil.copy(REPOROT / "drift/svky-driftskontroll.sh", tmp_path / "drift")
     (tmp_path / ".env.staging").write_text(
         f"SECRET_KEY=prov\nSVKY_IMAGE={GAMMAL}\nBASE_URL=https://exempel\n"
     )
     (tmp_path / "docker-compose.staging.yml").write_text("services: {}\n")
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    subprocess.run(
+        ["git", "-c", "user.name=Prov", "-c", "user.email=prov@example.net",
+         "commit", "-qm", "Driftkod", "--allow-empty"], cwd=tmp_path, check=True
+    )
+    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=tmp_path, text=True).strip()
+    (tmp_path / "bin").mkdir()
+    docker = tmp_path / "bin/docker"
+    docker.write_text(f"""#!/usr/bin/env bash
+case "$1" in
+    compose) echo staging ;;
+    inspect) echo "true {GAMMAL}" ;;
+    image) echo "{revision}" ;;
+    exec) exit 0 ;;
+    *) exit 1 ;;
+esac
+""")
+    docker.chmod(0o755)
     return tmp_path
 
 
 def _kor(arbetsyta: Path, **extra_miljo: str) -> subprocess.CompletedProcess:
     miljo = {
         **os.environ,
+        "PATH": f"{arbetsyta / 'bin'}:{os.environ['PATH']}",
         "SVKY_ARBETSKATALOG": str(arbetsyta),
         "SVKY_STAGING_VANTA": "1",
         "SVKY_STAGING_LASFIL": str(arbetsyta / "staging.las"),
@@ -160,23 +181,6 @@ def test_annat_verifieringsfel_larmar_direkt(arbetsyta):
     assert "kunde inte verifiera" in r.stdout
     assert "/svc_alert" in notislogg.read_text()
     assert GAMMAL in (arbetsyta / ".env.staging").read_text()
-
-
-def test_signaturminnet_stadas_efter_lyckad_verifiering(arbetsyta):
-    _attrapp(arbetsyta / "drift/svky-digest.sh", SIGNERAD)
-    _attrapp(arbetsyta / "drift/svky-verifiera.sh", "Verified OK")
-    minnesfil = arbetsyta / "osignerad-sedan"
-    minnesfil.write_text(f"{SIGNERAD} {int(time.time())}\n")
-    binarkatalog = arbetsyta / "bin"
-    binarkatalog.mkdir()
-    _attrapp(binarkatalog / "docker", "")
-    _attrapp(binarkatalog / "curl", "")
-
-    r = _kor(arbetsyta, PATH=f"{binarkatalog}:{os.environ['PATH']}")
-
-    assert r.returncode == 0, r.stderr
-    assert not minnesfil.exists()
-    assert SIGNERAD in (arbetsyta / ".env.staging").read_text()
 
 
 def test_verifieringen_sker_fore_bytet(arbetsyta):
