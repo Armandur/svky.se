@@ -22,6 +22,7 @@ from app.auth import get_current_user
 from app.config import BASE_URL, RESERVED_CODES, LinkStatus
 from app.database import get_db
 from app.markdown_safe import render_markdown
+from app.namnkatalog import normalisera_namn
 from app.swish import Swishfel, applank, betalning_ur_rad, qr_strang
 from app.templating import templates
 
@@ -180,7 +181,7 @@ async def integritet(request: Request):
 
 @router.api_route("/{code}", methods=["GET", "HEAD"])
 async def redirect_code(request: Request, code: str):
-    code = code.lower()  # P4.1: case-insensitive lookup
+    code = normalisera_namn(code)
     if code in RESERVED_CODES:
         raise HTTPException(status_code=404)
 
@@ -188,7 +189,12 @@ async def redirect_code(request: Request, code: str):
 
     with get_db() as db:
         # Kolla bundles först
-        bundle = db.execute("SELECT * FROM bundles WHERE code=? AND status=1", (code,)).fetchone()
+        bundle = db.execute(
+            """SELECT b.* FROM name_registry n
+               JOIN bundles b ON n.owner_type='bundle' AND n.owner_id=b.id
+               WHERE n.name=? AND b.status=1""",
+            (code,),
+        ).fetchone()
         if bundle:
             bundle = dict(bundle)
 
@@ -279,7 +285,9 @@ async def redirect_code(request: Request, code: str):
 
         # Sedan kortlänkar
         row = db.execute(
-            "SELECT id, target_url FROM links WHERE code=? AND status=?",
+            """SELECT l.id, l.target_url FROM name_registry n
+               JOIN links l ON n.owner_type='link' AND n.owner_id=l.id
+               WHERE n.name=? AND l.status=?""",
             (code, LinkStatus.ACTIVE),
         ).fetchone()
 

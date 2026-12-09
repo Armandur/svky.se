@@ -79,6 +79,13 @@ RESERVED_CODES = {
     "my-bundles",
     "mina-samlingar",
     "nyheter",
+    "healthz",
+    "docs",
+    "redoc",
+    "openapi.json",
+    "swish-kod.png",
+    "swish-kod.svg",
+    "swish-post",
     # Reserverade i förväg åt Swish-QR-generatorn (TASK-1673). Kontrollerat
     # 2026-09-07: ingen av dem var tagen i produktionen. Att reservera dem
     # innan funktionen finns kostar ingenting, medan att ta tillbaka en

@@ -15,6 +15,7 @@ from app.csrf import get_csrf_secret, validate_csrf_token
 from app.database import get_db
 from app.deps import check_rate_limit, get_user_or_redirect
 from app.mail import MailError, skicka_overlatelseforfragan
+from app.namnkatalog import flytta_reservation
 from app.templating import templates
 from app.validation import (
     MAX_NAME_LENGTH,
@@ -631,7 +632,7 @@ async def konvertera_lankar_till_samling(
             status_code=303,
         )
 
-    with get_db() as db:
+    with get_db(write_lock=True) as db:
         link = db.execute(
             "SELECT * FROM links WHERE id=? AND owner_id=? AND status=1",
             (link_id, user["id"]),
@@ -641,16 +642,10 @@ async def konvertera_lankar_till_samling(
         link = dict(link)
 
         code = link["code"]
-        existing_bundle = db.execute(
-            "SELECT id FROM bundles WHERE code=? AND status != 3", (code,)
-        ).fetchone()
-        if existing_bundle:
-            raise HTTPException(status_code=409, detail="En samling med den koden finns redan.")
+        old_bundle = db.execute("SELECT id FROM bundles WHERE code=?", (code,)).fetchone()
+        db.execute("UPDATE links SET status=3 WHERE id=?", (link_id,))
+        flytta_reservation(db, "link", link_id, "bundle", old_bundle["id"] if old_bundle else None)
 
-        # A status=3 bundle may still exist from a previous conversion - reactivate it.
-        old_bundle = db.execute(
-            "SELECT id FROM bundles WHERE code=? AND status=3", (code,)
-        ).fetchone()
         if old_bundle:
             bundle_id = old_bundle["id"]
             db.execute(
@@ -677,7 +672,5 @@ async def konvertera_lankar_till_samling(
                        VALUES (?,?,?,1)""",
                     (bundle_id, link.get("note") or code, link["target_url"]),
                 )
-
-        db.execute("UPDATE links SET status=3 WHERE id=?", (link_id,))
 
     return RedirectResponse(url=f"/mina-samlingar/{bundle_id}", status_code=303)

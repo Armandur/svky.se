@@ -3,6 +3,7 @@ from urllib.parse import urlparse
 
 from app.config import ALLOWED_EMAIL_DOMAIN, EGEN_DOMAN, RESERVED_CODES
 from app.domains import get_allowed_domains, match_domain, normalize_domain
+from app.namnkatalog import normalisera_namn
 
 # Maxlängder för fritextfält. Fälten lagras oavkortat i SQLite och renderas
 # upprepat i listor och på startsidan, så gränserna hindrar att en enskild
@@ -105,7 +106,7 @@ def validate_code(code: str) -> str | None:
     if len(code) < 2 or len(code) > 60:
         return "Koden måste vara 2-60 tecken lång."
 
-    if not re.match(r"^[a-z0-9-]+$", code):
+    if not re.fullmatch(r"[a-z0-9-]+", code):
         return "Koden får bara innehålla gemener (a-z), siffror (0-9) och bindestreck (-)."
 
     if code.startswith("-") or code.endswith("-"):
@@ -114,7 +115,7 @@ def validate_code(code: str) -> str | None:
     if "--" in code:
         return "Koden får inte innehålla två bindestreck i rad."
 
-    if code in RESERVED_CODES:
+    if normalisera_namn(code) in RESERVED_CODES:
         return f"'{code}' är ett reserverat ord och kan inte användas som kod."
 
     return None

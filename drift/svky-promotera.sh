@@ -166,7 +166,16 @@ fi
 # Listan går som ARGUMENT, inte genom en pipe. "python3 -" läser sitt
 # program från stdin, så heredocen skriver över pipen och sys.stdin är tom -
 # ett fel som ser ut som en trasig kodlista.
-if ! FRAGA=$(python3 - "$KODER" <<'PY' 2>&1
+if ! HAR_KATALOG=$(sqlite3 -readonly data/links.db \
+        "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='name_registry';" 2>&1); then
+    avbryt "kunde inte läsa namnkatalogens schema: $HAR_KATALOG"
+fi
+case "$HAR_KATALOG" in
+    0|1) ;;
+    *) avbryt "oväntat svar vid kontroll av namnkatalogens schema." ;;
+esac
+
+if ! FRAGA=$(python3 - "$KODER" "$HAR_KATALOG" <<'PY' 2>&1
 import json
 import sys
 
@@ -180,17 +189,23 @@ def rad(tabell):
     return (
         f"SELECT '{tabell}: ' || code || ' (status ' || status || "
         f"', ägare ' || COALESCE(owner_id, '-') || ')' "
-        f"FROM {tabell} WHERE code IN ({i})"
+        f"FROM {tabell} WHERE lower(trim(code, char(9,10,11,12,13,32))) IN ({i})"
     )
 
 
-print(f"{rad('links')} UNION ALL {rad('bundles')};")
+fraga = [rad('links'), rad('bundles')]
+if sys.argv[2] == "1":
+    fraga.append(
+        "SELECT 'tjänst: ' || name || ' (post ' || owner_id || ')' "
+        f"FROM name_registry WHERE owner_type='service' AND name IN ({i})"
+    )
+print(" UNION ALL ".join(fraga) + ";")
 PY
 ); then
     avbryt "kunde inte tolka kandidatens kodlista: $FRAGA"
 fi
 
-if ! KROCKAR=$(sqlite3 -separator ' ' data/links.db "$FRAGA" 2>&1); then
+if ! KROCKAR=$(sqlite3 -readonly -separator ' ' data/links.db "$FRAGA" 2>&1); then
     avbryt "kunde inte fråga produktionsdatan om reserverade koder: ${KROCKAR//$'\n'/; }"
 fi
 
@@ -201,7 +216,7 @@ if [ -n "$KROCKAR" ]; then
     # är det driftytan visar, och "se ovan" pekar på en journal ingen läser
     # mitt i ett byte. Alla statusar rapporteras: en avaktiverad länk kan
     # ägaren slå på igen, och blir då oåtkomlig utan att någon rört den.
-    avbryt "kandidaten reserverar koder som redan finns i produktionen: ${KROCKAR//$'\n'/; }. Byt kod på länken, eller ta bort koden ur RESERVED_CODES, innan du befordrar."
+    avbryt "kandidaten reserverar koder som redan finns i produktionen: ${KROCKAR//$'\n'/; }. Byt kod på posten eller ta bort koden ur RESERVED_CODES före befordring."
 fi
 echo "  Reserverade:   inga krockar"
 steg "reserverade koder"

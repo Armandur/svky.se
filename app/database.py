@@ -1,6 +1,14 @@
 import os
 import sqlite3
 from contextlib import contextmanager
+from pathlib import Path
+
+from app.namnkatalog import (
+    installera_namnkatalog,
+    kontrollera_namn,
+    oppna_for_inventering,
+    synka_appnamn,
+)
 
 DATABASE_PATH = os.environ.get("DATABASE_PATH", "data/links.db")
 
@@ -20,9 +28,11 @@ def get_connection() -> sqlite3.Connection:
 
 
 @contextmanager
-def get_db():
+def get_db(*, write_lock: bool = False):
     conn = get_connection()
     try:
+        if write_lock:
+            conn.execute("BEGIN IMMEDIATE")
         yield conn
         conn.commit()
     except Exception:
@@ -33,6 +43,10 @@ def get_db():
 
 
 def init_db():
+    databas = Path(DATABASE_PATH)
+    if databas.is_file():
+        with oppna_for_inventering(databas) as lasare:
+            kontrollera_namn(lasare)
     os.makedirs(
         os.path.dirname(DATABASE_PATH) if os.path.dirname(DATABASE_PATH) else ".", exist_ok=True
     )
@@ -244,6 +258,10 @@ def init_db():
         )
         conn.commit()
         _run_migrations(conn)
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            kontrollera_namn(conn)
+            synka_appnamn(conn)
         _seed_admins(conn)
 
 
@@ -666,14 +684,15 @@ MIGRATIONS: list[tuple[int, object]] = [
     (13, _mig_013_easter_egg_triggers),
     (14, _mig_014_bundle_kodformat),
     (15, _mig_015_gravplatser),
+    (17, installera_namnkatalog),
 ]
 
 
 def _run_migrations(conn: sqlite3.Connection) -> None:
     """Kör alla migrationer som ännu inte registrerats i schema_version."""
-    current = conn.execute("SELECT COALESCE(MAX(version), 0) FROM schema_version").fetchone()[0]
-    for version, fn in MIGRATIONS:
-        if version > current:
+    tillampade = {version for (version,) in conn.execute("SELECT version FROM schema_version")}
+    for version, fn in sorted(MIGRATIONS):
+        if version not in tillampade:
             fn(conn)
             conn.execute("INSERT INTO schema_version (version) VALUES (?)", (version,))
             conn.commit()

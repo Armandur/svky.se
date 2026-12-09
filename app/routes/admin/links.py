@@ -13,6 +13,7 @@ from app.csrf import get_csrf_secret, validate_csrf_token
 from app.database import get_db
 from app.deps import get_admin_or_redirect
 from app.mail import MailError, skicka_verifieringsmail
+from app.namnkatalog import NAMNET_UPPTAGET, har_reservation, normalisera_namn, reservation
 from app.ownership import move_twin_rows
 from app.routes.user.links import _qr_paket, _qr_svar
 from app.templating import templates
@@ -162,7 +163,7 @@ async def admin_create_link(
     if note_error:
         errors["note"] = note_error
 
-    code = code.strip().lower()
+    code = normalisera_namn(code)
     if code:
         code_error = validate_code(code)
         if code_error:
@@ -183,10 +184,10 @@ async def admin_create_link(
             status_code=422,
         )
 
-    with get_db() as db:
+    with get_db(write_lock=True) as db:
         if not code:
             code = generate_unique_code(db)
-        elif db.execute("SELECT id FROM links WHERE code=?", (code,)).fetchone():
+        elif reservation(db, code):
             takeovers = pending_takeover_count(db)
             return templates.TemplateResponse(
                 "admin/create_link.html",
@@ -194,7 +195,7 @@ async def admin_create_link(
                     "request": request,
                     "user": admin,
                     "pending_takeovers": takeovers,
-                    "errors": {"code": f"Koden '{code}' är redan tagen."},
+                    "errors": {"code": NAMNET_UPPTAGET},
                     "values": {"target_url": target_url, "code": code, "note": note},
                 },
                 status_code=422,
@@ -283,7 +284,7 @@ async def admin_toggle_link(request: Request, link_id: int, csrf_token: str = Fo
         raise HTTPException(status_code=403)
     admin = get_admin_or_redirect(request)
 
-    with get_db() as db:
+    with get_db(write_lock=True) as db:
         row = db.execute("SELECT status, code FROM links WHERE id=?", (link_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404)
@@ -292,12 +293,7 @@ async def admin_toggle_link(request: Request, link_id: int, csrf_token: str = Fo
             new_status = LinkStatus.DISABLED_ADMIN
             action = "admin_deactivate"
         else:
-            # Blockera återaktivering om en aktiv samling med samma kod finns
-            active_bundle = db.execute(
-                "SELECT id FROM bundles WHERE code=? AND status=1",
-                (row["code"],),
-            ).fetchone()
-            if active_bundle:
+            if not har_reservation(db, "link", link_id):
                 return RedirectResponse(
                     url=f"/admin/links?error=converted_bundle&code={row['code']}",
                     status_code=303,
