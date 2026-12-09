@@ -3,6 +3,7 @@
 .env.dev
 .env.local
 .env.staging
+/bibelord-rss/.env.prod
 
 # Föregående version, skriven av svky-promotera.sh och
 # svky-uppdatera-staging.sh före ett byte. De är vägen tillbaka och ska
