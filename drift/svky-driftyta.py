@@ -68,6 +68,8 @@ OPERATIONER = {
 MALOPERATIONER = {
     "godkann-mal": "Godkänn tjänstemål",
     "aterkalla-mal": "Återkalla tjänstemål",
+    "godkann-mal-produktion": "Godkänn tjänstemål i produktion",
+    "aterkalla-mal-produktion": "Återkalla tjänstemål i produktion",
 }
 MAL_ID = re.compile(r"[a-z][a-z0-9-]{0,62}")
 
@@ -117,8 +119,12 @@ def begar(operation: str) -> str | None:
     return None
 
 
-def _malversion(rad: dict) -> str:
-    return hashlib.sha256(json.dumps(rad, sort_keys=True).encode()).hexdigest()
+def _malversion(rad: dict, sektion: str) -> str:
+    return hashlib.sha256(json.dumps([sektion, rad], sort_keys=True).encode()).hexdigest()
+
+
+def _malsektion(operation: str) -> str:
+    return "tjanstemal_produktion" if operation.endswith("-produktion") else "tjanstemal"
 
 
 def _malrad(data: dict, mal_id: str) -> dict:
@@ -129,6 +135,8 @@ def _malrad(data: dict, mal_id: str) -> dict:
 
 
 def _begar_mal(operation: str, falt: dict) -> tuple[str | None, int]:
+    if operation == "godkann-mal-produktion" and falt.get("bekrafta") != ["ja"]:
+        return "Kryssa i rutan för att godkänna målet i produktion.", 400
     mal_id, *ovriga = falt.get("mal_id", [""])
     if ovriga or not MAL_ID.fullmatch(mal_id):
         return "Begäran behöver ett giltigt mål-ID.", 400
@@ -139,13 +147,14 @@ def _begar_mal(operation: str, falt: dict) -> tuple[str | None, int]:
         return "Lägesfilen saknas. Prova när samlaren har uppdaterat läget.", 409
     if lagefel:
         return lagefel, 409
-    data = lage.get("tjanstemal") or {}
+    sektion = _malsektion(operation)
+    data = lage.get(sektion) or {}
     rad = _malrad(data, mal_id)
     if not any(rad.values()):
         return "Målet finns inte i lägesfilen.", 404
-    if fel := data.get("registerfel"):
+    if fel := data.get("registerfel") or data.get("publicerare_saknas"):
         return fel, 409
-    if operation == "godkann-mal":
+    if operation.startswith("godkann-mal"):
         if rad["godkant"]:
             return "Målet är redan godkänt. Återkalla det först.", 409
         if not rad["upptackt"]:
@@ -154,7 +163,7 @@ def _begar_mal(operation: str, falt: dict) -> tuple[str | None, int]:
             return fel, 400
     elif not rad["godkant"]:
         return "Målet finns inte bland godkända mål i lägesfilen.", 404
-    if falt.get("version") != [_malversion(rad)]:
+    if falt.get("version") != [_malversion(rad, sektion)]:
         return "Läget har ändrats. Granska målet och försök igen.", 409
     try:
         with tempfile.NamedTemporaryFile(dir=BEGARAN, prefix=".mal-") as fil:
@@ -409,13 +418,17 @@ def _maluppgifter(mal: dict) -> str:
     )
 
 
-def _tjanstemal(data: dict, inaktiva: set, lagefel: str | None) -> str:
+def _tjanstemal(sektion: str, data: dict, inaktiva: set, lagefel: str | None) -> str:
+    produktion = sektion == "tjanstemal_produktion"
+    miljo = "produktion" if produktion else "staging"
     rader = []
     idn = data.get("upptackta", {}).keys() | data.get("godkanda", {}).keys()
     for mal_id in sorted(idn):
         rad = _malrad(data, mal_id)
         upptackt, godkant = rad["upptackt"], rad["godkant"]
         operation = "aterkalla-mal" if godkant else "godkann-mal"
+        if produktion:
+            operation += "-produktion"
         mal = upptackt.get("mal") if upptackt else None
         if godkant and mal and godkant != mal:
             status = "Etiketterna har ändrats. Återkalla innan du godkänner de nya uppgifterna."
@@ -432,14 +445,23 @@ def _tjanstemal(data: dict, inaktiva: set, lagefel: str | None) -> str:
             uppgifter += f"<h4>Upptäckta uppgifter</h4>{_maluppgifter(mal)}"
         knapp = ""
         if godkant or mal:
-            namn = "Återkalla" if godkant else "Godkänn"
+            verb = "Återkalla" if godkant else "Godkänn"
+            namn = f"{verb} i {miljo}" if produktion else verb
             disabled = " disabled" if (
-                lagefel or data.get("registerfel") or operation in inaktiva
+                lagefel or data.get("registerfel") or data.get("publicerare_saknas")
+                or operation in inaktiva
             ) else ""
+            bekraftelse = (
+                '<label class="malbekraftelse">'
+                '<input type="checkbox" name="bekrafta" value="ja" required>'
+                'Jag vill godkänna målet i produktion</label>'
+                if produktion and not godkant else ""
+            )
             knapp = f"""<form method="post" action="/begar/{operation}">
               <input type="hidden" name="mal_id" value="{esc(mal_id)}">
-              <input type="hidden" name="version" value="{_malversion(rad)}">
-              <button{disabled} aria-label="{namn} {esc(mal_id)}">{namn}</button>
+              <input type="hidden" name="version" value="{_malversion(rad, sektion)}">
+              {bekraftelse}
+              <button{disabled} aria-label="{verb} {esc(mal_id)} i {miljo}">{namn}</button>
             </form>"""
         rader.append(
             f'<li><h3>{esc(mal_id) or "Mål utan ID"}</h3><p>{esc(status)}</p>'
@@ -454,16 +476,21 @@ def _tjanstemal(data: dict, inaktiva: set, lagefel: str | None) -> str:
     if resultat:
         klass = "varning" if resultat.get("fel") else "ok-rad"
         kvitto = (
-            f'<p class="{klass}" id="malresultat">Senaste begäran. {esc(resultat["besked"])} '
+            f'<p class="{klass}">Senaste begäran. {esc(resultat["besked"])} '
             f'{_tid(resultat.get("tid")) if resultat.get("tid") else ""}</p>'
         )
     if rader:
         lista = '<ul class="mallista">' + "".join(rader) + "</ul>"
-    elif felrader:
+    elif felrader or data.get("publicerare_saknas"):
         lista = ""
     else:
         lista = "<p>Samlaren har ännu inga tjänstemål att visa.</p>"
-    return f'<section class="kort" id="tjanstemal"><h2>Tjänstemål i staging</h2>{kvitto}{felrader}{lista}</section>'
+    information = (
+        f'<p>{esc(data["publicerare_saknas"])}</p>' if data.get("publicerare_saknas") else ""
+    )
+    ankare = sektion.replace("_", "-")
+    return (f'<section class="kort tjanstemal" id="{ankare}"><h2>Tjänstemål i {miljo}</h2>'
+            f'{information}{kvitto}{felrader}{lista}</section>')
 
 
 def stagingens_besked(exitkod: str) -> str:
@@ -708,8 +735,10 @@ def fragment(besked: str = "", beskedklass: str = "") -> str:
     lagg(6, diff if "info-rad" not in diff else "")
     lagg(6, nytt if "info-rad" not in nytt else "")
     radblock = "\n".join(h for _, h in sorted(rader, key=lambda r: r[0]))
-    maldata = lage.get("tjanstemal") or {}
-    malresultat = maldata.get("resultat") or {}
+    maldata = {sektion: lage.get(sektion) or {}
+               for sektion in ("tjanstemal", "tjanstemal_produktion")}
+    malresultat = {r["operation"]: r for data in maldata.values()
+                   if (r := data.get("resultat")) and r.get("operation") in MALOPERATIONER}
     inaktiva = kvar | {
         op for op in MALOPERATIONER if f"svky-begaran-{op}.path" in (trasiga or "")
     }
@@ -719,7 +748,7 @@ def fragment(besked: str = "", beskedklass: str = "") -> str:
 {_kort("Staging", stag)}
 {_kort("Produktion", prod)}
 {_driftkort(drift)}
-{_tjanstemal(maldata, inaktiva, fel)}
+{"".join(_tjanstemal(sektion, data, inaktiva, fel) for sektion, data in maldata.items())}
 {knappar}
 <div class="sidopanel">
 <section class="kort automatik">
@@ -793,7 +822,9 @@ SKAL = r"""<!doctype html>
          box-shadow: 0 1px 3px rgba(0,0,0,.08); }
  .kort h2 { font-size: 1rem; margin: 0 0 .6rem; display: flex; gap: .6rem;
             align-items: center; }
- #tjanstemal { grid-column: 1 / -1; overflow-wrap: anywhere; }
+ .tjanstemal { grid-column: 1 / -1; overflow-wrap: anywhere; }
+ #tjanstemal-produktion { border-left: 4px solid #8c2b2b; }
+ #tjanstemal-produktion button { background: #8c2b2b; }
  .mallista { list-style: none; padding: 0; margin: 0; display: grid; gap: .75rem; }
  .mallista > li { border-top: 1px solid #e4e4e8; padding-top: .75rem; }
  .mallista h3, .mallista h4, .mallista p { margin: 0 0 .35rem; }
@@ -801,6 +832,7 @@ SKAL = r"""<!doctype html>
  .mallista details { margin-bottom: .5rem; }
  .mallista summary { cursor: pointer; }
  .mallista button { min-height: 44px; }
+ .malbekraftelse { flex-basis: 100%; min-height: 44px; }
  .automatik { padding: .7rem 1rem; box-shadow: none; }
  .automatik h2 { font-size: .9rem; margin-bottom: .3rem; }
  .automatik p { font-size: .82rem; margin: .2rem 0; }
@@ -920,6 +952,8 @@ function knappFor(operation) {
 // en ny, så en sparad elementreferens pekar på något som inte längre finns i
 // dokumentet - spinnern satt då på ett borttaget element och syntes aldrig.
 function applicera() {
+  // Formulären får svensk återkoppling även efter att ett nytt fragment har ersatt dem.
+  innehall.querySelectorAll('form[action^="/begar/"]').forEach(f => f.noValidate = true);
   if (!jobb) return;
   const knapp = knappFor(jobb.operation);
   if (knapp) { knapp.disabled = true; knapp.classList.add('arbetar'); }
@@ -974,10 +1008,11 @@ function foljUppJobb() {
   // inget besked.
   const f = jobb.fore;
   if (jobb.malId) {
-    const r = JSON.parse(t.malresultat || '{}');
-    if (t.malresultat === f.malresultat || r.operation !== jobb.operation ||
-        (r.id && r.id !== jobb.malId)) return;
-    sattStatus(r.besked, r.fel ? 'tappad' : 'klart');
+    const r = JSON.parse(t.malresultat || '{}')[jobb.operation];
+    const fore = JSON.parse(f.malresultat || '{}')[jobb.operation];
+    if (!r || r.tid === fore?.tid || (r.id && r.id !== jobb.malId)) return;
+    const prefix = jobb.operation.endsWith('-produktion') ? 'Produktion. ' : '';
+    sattStatus(prefix + r.besked, r.fel ? 'tappad' : 'klart');
   } else if (jobb.operation === 'uppdatera') {
     if (t.stagingbesked) {
       sattStatus(t.stagingbesked, 'tappad');
@@ -1031,20 +1066,19 @@ async function hamta(besked) {
   }
 }
 
-// Stäng av webbläsarens egen validering NÄR JS finns. required ligger kvar i
-// markupen så formuläret fortfarande skyddas utan JS, men bubblan den visar
-// är på webbläsarens språk och lägger sig ÖVER knappen på 390px. Med JS
-// igång svarar vi på svenska i statusraden i stället.
-document.querySelectorAll('form[action^="/begar/"]').forEach(f => f.noValidate = true);
+applicera();
 
 document.addEventListener('submit', async (e) => {
   const form = e.target.closest('form[action^="/begar/"]');
   if (!form) return;
   e.preventDefault();
 
+  const operation = form.action.split('/begar/')[1];
   const ruta = form.querySelector('input[type=checkbox][required]');
   if (ruta && !ruta.checked) {
-    sattStatus('Kryssa i rutan först - den här knappen byter version i produktionen.', 'tappad');
+    sattStatus(operation === 'godkann-mal-produktion'
+      ? 'Kryssa i rutan för att godkänna målet i produktion.'
+      : 'Kryssa i rutan först - den här knappen byter version i produktionen.', 'tappad');
     ruta.focus();
     return;
   }
@@ -1053,9 +1087,7 @@ document.addEventListener('submit', async (e) => {
   // millisekunder - då trycker man igen.
   const t0 = tillstand();
   const data = new URLSearchParams(new FormData(form));
-  jobb = {fore: t0, malId: data.get('mal_id'),
-          operation: form.action.split('/begar/')[1],
-          start: Date.now()};
+  jobb = {fore: t0, malId: data.get('mal_id'), operation, start: Date.now()};
   applicera();
   sattStatus('Begäran skickad…', 'arbetar');
 
@@ -1074,6 +1106,7 @@ document.addEventListener('submit', async (e) => {
       // Att ersätta den med "Begäran avvisades" hade dolt orsaken.
       slutaArbeta();
       innehall.innerHTML = await svar.text();
+      applicera();
       const rad = innehall.querySelector('#besked');
       sattStatus(rad ? rad.textContent.trim() : 'Begäran avvisades.', 'tappad');
       return;
@@ -1286,7 +1319,7 @@ class Handler(BaseHTTPRequestHandler):
             self._sida("Begäran har fel storlek.", "varning", 400)
             return
         kropp = self.rfile.read(langd).decode("utf-8", "replace")
-        falt = parse_qs(kropp)
+        falt = parse_qs(kropp, keep_blank_values=True)
 
         if operation in MALOPERATIONER:
             origin = self.headers.get("Origin")
@@ -1315,7 +1348,8 @@ class Handler(BaseHTTPRequestHandler):
 
         # 303 så en omladdning inte skickar begäran igen.
         self.send_response(303)
-        self.send_header("Location", "/#tjanstemal" if operation in MALOPERATIONER else "/")
+        ankare = _malsektion(operation).replace("_", "-")
+        self.send_header("Location", f"/#{ankare}" if operation in MALOPERATIONER else "/")
         self.send_header("Content-Length", "0")
         self.end_headers()
 

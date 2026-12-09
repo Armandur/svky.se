@@ -426,7 +426,7 @@ def test_knappens_upptagetlage_haller_pa_operationen_inte_elementet():
     sparad elementreferens pekar då på något som inte längre finns i
     dokumentet, och spinnern sitter kvar på det borttagna elementet."""
     kod = (REPOROT / "drift/svky-driftyta.py").read_text()
-    assert "operation: form.action.split('/begar/')[1]" in kod
+    assert "const operation = form.action.split('/begar/')[1]" in kod
     assert "knapp: knapp" not in kod, "håller en elementreferens"
     # applicera() måste köras efter varje hämtning, annars försvinner läget
     hamta = kod[kod.index("async function hamta"):kod.index("document.addEventListener")]

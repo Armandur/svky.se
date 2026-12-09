@@ -41,6 +41,8 @@ svky-begaran-inloggningslankar.path
 svky-begaran-inloggningslankar.service
 svky-begaran-godkann-mal.path
 svky-begaran-aterkalla-mal.path
+svky-begaran-godkann-mal-produktion.path
+svky-begaran-aterkalla-mal-produktion.path
 svky-begaran-tjanstemal@.service
 "
 
@@ -56,6 +58,8 @@ svky-begaran-rulla-ut.path
 svky-begaran-inloggningslankar.path
 svky-begaran-godkann-mal.path
 svky-begaran-aterkalla-mal.path
+svky-begaran-godkann-mal-produktion.path
+svky-begaran-aterkalla-mal-produktion.path
 "
 
 install -m 755 drift/svky-driftyta.py /usr/local/bin/svky-driftyta
