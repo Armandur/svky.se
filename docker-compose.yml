@@ -14,6 +14,7 @@ services:
     image: ${SVKY_IMAGE:?sätt SVKY_IMAGE i .env, se docs/staging.md}
     volumes:
       - ./data:/app/data
+      - tjanstestatus:/app/tjanstestatus:ro
     env_file: .env
     environment:
       # Utan detta litar uvicorn bara på X-Forwarded-For från 127.0.0.1. Caddy
@@ -22,10 +23,11 @@ services:
       # INTE publicerar någon port utåt - tjänsten nås bara via caddy i det
       # interna nätet, som sätter X-Forwarded-For själv.
       FORWARDED_ALLOW_IPS: "*"
+      TJANS_PUBLICERING: "1"
     restart: unless-stopped
 
   caddy:
-    image: caddy:2-alpine
+    image: caddy:2.11.4-alpine@sha256:6aeddd44c3078b0f9a35206472a11420648a79c184603ef95957d0a20044cb2b
     ports:
       - "80:80"
       - "443:443"
@@ -33,10 +35,39 @@ services:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data
       - caddy_config:/config
+      - caddy_admin:/run/svky-caddy
+    networks: [default, tjanster]
     restart: unless-stopped
     depends_on:
       - svky
 
+  publicerare:
+    build:
+      context: .
+      dockerfile: drift/tjansteproxy/Dockerfile
+    environment:
+      TJANS_PUBLIC_ORIGIN: "https://svky.se"
+      TJANS_CADDY_VARD: "svky.se"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./data:/databas:ro
+      - ${SVKY_PROD_TARGETS_DIR:-./tjanstemal}:/mal:ro
+      - caddy_admin:/run/svky-caddy:ro
+      - publicerarjournal:/var/lib/svky-publisher
+      - tjanstestatus:/status
+    networks: [tjanster]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
+
 volumes:
   caddy_data:
   caddy_config:
+  caddy_admin:
+  publicerarjournal:
+  tjanstestatus:
+
+networks:
+  tjanster:
+    internal: true

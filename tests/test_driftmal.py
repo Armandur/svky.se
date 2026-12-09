@@ -263,6 +263,7 @@ def test_hela_kedjan_med_tva_tjanster_och_publiceraren(prov, client, monkeypatch
         prov.register,
         prov.katalog / "journal.json",
         prov.katalog / "status.json",
+        vard=None,
     )
     status = publicerare.stam_av()
     assert [v["prefix"] for v in status["aktiva_vagar"]] == ["annat", "bibelord"]

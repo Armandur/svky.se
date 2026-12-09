@@ -77,6 +77,9 @@ def _vanta(las, villkor, sekunder=45):
 
 
 class Stack:
+    composefil = "docker-compose.staging.yml"
+    provfil = "tests/tjansteproxy/compose.yml"
+
     def __init__(self, tmp_path, bibelord=False):
         self.namn = f"svky-tjansteprov-{uuid.uuid4().hex[:8]}"
         self.port = int(subprocess.check_output(["svc", "port"], text=True).strip())
@@ -111,9 +114,9 @@ class Stack:
                 "--profile",
                 "tjansteproxy",
                 "-f",
-                "docker-compose.staging.yml",
+                self.composefil,
                 "-f",
-                "tests/tjansteproxy/compose.yml",
+                self.provfil,
                 *args,
             ],
             env=self.env,
