@@ -22,3 +22,19 @@ services:
       - ./tests/tjansteproxy:/prov:ro
       - ./app/static/fonts:/fonts:ro
     networks: [tjanster]
+  bibelord-rss:
+    build:
+      context: ./bibelord-rss
+    command: ["python", "-u", "/prov/bibelord_kalla.py"]
+    environment:
+      PYTHONPATH: /app
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    volumes:
+      - ./tests/tjansteproxy:/prov:ro
+      - ${TJANS_PROVKATALOG:?}/kalla:/provdata:ro
+      - bibelord_cache:/data
+    networks: [tjanster]
+volumes:
+  bibelord_cache:

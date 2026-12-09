@@ -61,6 +61,7 @@ Den fasta omskrivningen skickar alltid driftens godkända sökväg till målet, 
 Caddy filtrerar sessionsuppgifter och sätter en CSP-sandlåda som ger widgeten en opak origin. Den avvisar omdirigeringar från målet.
 Lista publika resurser som behöver anonyma CORS-svar under `cors`. Det gäller till exempel webbtypsnitt och revisionsanrop.
 Skript, stilmallar, bilder, typsnitt och revisionsanrop behöver använda vägar under det valda prefixet.
+Caddy sätter `X-Forwarded-Prefix` till det publicerade prefixet, med inledande snedstreck. Det ersätter klientens eventuella värde.
 
 ## Kontrakt med admin
 
@@ -105,3 +106,87 @@ SVKY_TJANSTEPROXY_PROV=1 .venv/bin/python -m pytest -q tests/test_tjansteproxy*.
 ```
 
 Sätt även `SVKY_TJANSTEPROXY_WEBBLASARE=$HOME/.local/share/shot-venv/bin/python` för Chromium-provet.
+
+### Bibelord i lokal Compose
+
+Provet kör Bibelords egen image med en syntetisk källa på det interna målnätet.
+Admin publicerar samma container under `/bibelord` och `/andraord` och publicerar sedan ett separat testmål.
+Provet kontrollerar widgeten med tom cache, RSS-varianterna och ett versbyte i öppna widgetar vid 390 och 1280 pixlar.
+Det stoppar Bibelord, inaktiverar prefixet, startar tjänsten och återställer revisionen från admin.
+Grannlänken ska ge samma HTTP 302 och Location under hela förloppet.
+
+```sh
+SVKY_TJANSTEPROXY_PROV=1 \
+SVKY_TJANSTEPROXY_WEBBLASARE="$HOME/.local/share/shot-venv/bin/python" \
+  .venv/bin/python -m pytest -q -s tests/test_tjansteproxy_compose.py -k bibelord
+```
+
+Kompatibilitetsprovet använde Chromium 53.0.2785.0 på det interna målnätet via Caddy.
+Vid 1280 × 900 laddade båda Spectral-filerna och widgeten anpassade textstorleken.
+Den öppna widgeten hämtade revisionen med `Origin: null` och visade nästa provvers efter den ordinarie minutkontrollen.
+
+### Bibelord på staging efter separat klartecken
+
+1. Ledaren inväntar lokalt test och merge-OK. Ledaren tar sedan ett separat beslut om staging.
+2. Ledaren pushar den mergade versionen efter pushklartecken. Stagingtimern hämtar och verifierar appens signerade image.
+3. Drift hämtar driftkoden för samma commit via driftytan. Drift förbereder staging enligt början av dokumentet.
+4. Drift skapar `bibelord-rss/.env` på stagingvärden med filrättighet `0600` och sätter `SVK_WEBAPI_KEY`.
+   Filen är gitignorerad och undantagen från Bibelords byggkontext.
+5. Drift startar stagingprofilens Caddy och publicerare. Det skapar målnätet `svky-staging_tjanster`.
+6. Drift bygger och startar Bibelord med kommandot nedan. Tjänsten behöver utgående DNS och HTTPS på port 443 till `www.svenskakyrkan.se`.
+   Det separata källnätet ger utgående trafik. Målcontainern publicerar ingen värdport.
+7. Drift lägger in målet nedan genom att ersätta `mal.json` atomärt. Behåll andra godkända mål i filen.
+8. Drift kontrollerar appens `/healthz` på Caddys loopbackport och Bibelords hälsa i publicerarens statusfil.
+   Drift pekar sedan om Tailscale Serve på 8443 till den porten. Mailpit behåller sin port.
+9. En stagingadmin förhandsvisar och aktiverar prefixet `bibelord` med mål-ID `bibelord-rss`. Rasmus provar länkarna över tailnet.
+
+```sh
+docker compose -p svky-staging -f docker-compose.staging.yml --env-file .env.staging \
+  --profile tjansteproxy up -d --build caddy-tjanster publicerare
+docker compose -f bibelord-rss/compose.staging.yml up -d --build
+```
+
+Efter registerbytet och hälsokontrollen pekar drift Serve till Caddy. Exemplet använder Caddys loopbackport 8002.
+
+```sh
+curl -fsS http://127.0.0.1:8002/healthz
+sudo tailscale serve --bg --https=8443 http://127.0.0.1:8002
+sudo tailscale serve status
+```
+
+```json
+{
+  "bibelord-rss": {
+    "namn": "Dagens bibelord",
+    "vard": "bibelord-rss",
+    "port": 8080,
+    "halsovag": "/healthz",
+    "publika_vagar": {
+      "/": "/widget",
+      "/rss.xml": "/rss.xml",
+      "/widget/revision": "/widget/revision",
+      "/widget-assets/widget.css": "/widget-assets/widget.css",
+      "/widget-assets/widget.js": "/widget-assets/widget.js",
+      "/widget-assets/screen-refresh.js": "/widget-assets/screen-refresh.js",
+      "/widget-assets/Spectral-Regular.ttf": "/widget-assets/Spectral-Regular.ttf",
+      "/widget-assets/Spectral-Italic.ttf": "/widget-assets/Spectral-Italic.ttf",
+      "/widget-assets/OFL.txt": "/widget-assets/OFL.txt"
+    },
+    "cors": [
+      "/widget/revision",
+      "/widget-assets/Spectral-Regular.ttf",
+      "/widget-assets/Spectral-Italic.ttf"
+    ]
+  }
+}
+```
+
+Vid källfel behåller Bibelord den senaste giltiga versen. Om nyckeln saknas i miljön loggar tjänsten det och hoppar över källanropen.
+Med tom cache visar widgeten reservtext med HTTP 200. RSS svarar med HTTP 503 tills tjänsten har en vers.
+Hälsoadressen mäter om tjänsten svarar. Kontrollera RSS eller widgeten för att se om källhämtningen har gett en vers.
+I staging väljer admin prefixet. `BIBELORD_PUBLIC_PREFIX` är reserv för en annan proxy som saknar `X-Forwarded-Prefix`.
+
+På staging återstår att kontrollera signerad version, vägval genom Tailscale Serve och HTTPS-svar från den riktiga adressen.
+Prova med två tailnet-klienter om de delar gräns för anrop. Kontrollera verklig källhämtning och ett dygnsskifte.
+Om provet behöver backa, inaktivera tjänsten och peka tillbaka Serve till appens gamla loopbackport.
+Inför ett separat produktionsbeslut återstår prov på fysisk PLAYipp-spelare, stöd från källägaren, villkor för återpublicering och utsedd driftansvarig.
