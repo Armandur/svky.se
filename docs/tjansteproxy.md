@@ -132,6 +132,9 @@ Den öppna widgeten hämtade revisionen med `Origin: null` och visade nästa pro
 3. Drift hämtar driftkoden för samma commit via driftytan. Drift förbereder staging enligt början av dokumentet.
 4. Drift skapar `bibelord-rss/.env` på stagingvärden med filrättighet `0600` och sätter `SVK_WEBAPI_KEY`.
    Filen är gitignorerad och undantagen från Bibelords byggkontext.
+   Bibelord skickar nyckeln i HTTP-huvudet `SvkAuthSvc-ApiKey`.
+   Webbplatsens OpenAPI dokumenterar huvudet för Enheter v2. Stödet för `/api-v3/bibleword` är obekräftat.
+   [OpenAPI för Enheter v2](https://www.svenskakyrkan.se/webapi/api-v2/swagger/Enheterv2/swagger.json)
 5. Drift startar stagingprofilens Caddy och publicerare. Det skapar målnätet `svky-staging_tjanster`.
 6. Drift bygger och startar Bibelord med kommandot nedan. Tjänsten behöver utgående DNS och HTTPS på port 443 till `www.svenskakyrkan.se`.
    Det separata källnätet ger utgående trafik. Målcontainern publicerar ingen värdport.
@@ -139,6 +142,9 @@ Den öppna widgeten hämtade revisionen med `Origin: null` och visade nästa pro
 8. Drift kontrollerar appens `/healthz` på Caddys loopbackport och Bibelords hälsa i publicerarens statusfil.
    Drift pekar sedan om Tailscale Serve på 8443 till den porten. Mailpit behåller sin port.
 9. En stagingadmin förhandsvisar och aktiverar prefixet `bibelord` med mål-ID `bibelord-rss`. Rasmus provar länkarna över tailnet.
+10. Drift verifierar huvudstödet genom att kontrollera att Bibelord hämtar en vers från källan efter start.
+    Prova med tom cache och kontrollera att RSS går från HTTP 503 till 200 eller börjar direkt med 200.
+    Om källan svarar HTTP 401 eller 403 anger Bibelords logg att källan avvisade API-nyckeln.
 
 ```sh
 docker compose -p svky-staging -f docker-compose.staging.yml --env-file .env.staging \
@@ -189,4 +195,6 @@ I staging väljer admin prefixet. `BIBELORD_PUBLIC_PREFIX` är reserv för en an
 På staging återstår att kontrollera signerad version, vägval genom Tailscale Serve och HTTPS-svar från den riktiga adressen.
 Prova med två tailnet-klienter om de delar gräns för anrop. Kontrollera verklig källhämtning och ett dygnsskifte.
 Om provet behöver backa, inaktivera tjänsten och peka tillbaka Serve till appens gamla loopbackport.
+Om källprovet misslyckas, inaktivera Bibelords prefix i admin.
+Stoppa sedan Bibelord med `docker compose -f bibelord-rss/compose.staging.yml stop`.
 Inför ett separat produktionsbeslut återstår prov på fysisk PLAYipp-spelare, stöd från källägaren, villkor för återpublicering och utsedd driftansvarig.

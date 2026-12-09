@@ -9,7 +9,9 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 from xml.etree import ElementTree as ET
 
-from feed import Feed, FeedServer, fetch_verse
+from feed import API_URL, Feed, FeedServer, SourceError, fetch_verse
+
+PROVNYCKEL = "syntetisk-provnyckel"
 
 PAYLOAD = {
     "text": "Frid & glädje <br>    första  raden    \r\n    andra   raden\ntredje      sista",
@@ -31,10 +33,13 @@ class FeedTest(unittest.TestCase):
         with patch("feed.build_opener") as opener:
             response = opener.return_value.open.return_value.__enter__.return_value
             response.read.return_value = json.dumps(PAYLOAD).encode()
-            verse = fetch_verse("")
+            verse = fetch_verse(PROVNYCKEL)
             self.assertEqual(verse["text"], PAYLOAD["text"])
             self.assertEqual(verse["reference"], "Ps 1:1")
             self.assertEqual(verse["link"], PAYLOAD["links"][0]["link"])
+            request = opener.return_value.open.call_args.args[0]
+            self.assertEqual(request.full_url, API_URL)
+            self.assertEqual(request.get_header("Svkauthsvc-apikey"), PROVNYCKEL)
             self.assertEqual(opener.return_value.open.call_args.kwargs["timeout"], 10)
 
             for payload in (
@@ -48,8 +53,43 @@ class FeedTest(unittest.TestCase):
                 },
             ):
                 response.read.return_value = json.dumps(payload).encode()
-                with self.subTest(payload=payload), self.assertRaises(ValueError):
+                with self.subTest(payload=payload), self.assertRaises(SourceError):
                     fetch_verse("")
+
+            response.read.return_value = PROVNYCKEL.encode()
+            with self.assertRaises(SourceError) as raised:
+                fetch_verse(PROVNYCKEL)
+            self.assertEqual(str(raised.exception), "Källsvaret saknar ett giltigt bibelord.")
+            self.assertIsNone(raised.exception.__context__)
+
+    def test_source_errors_keep_key_out_of_exceptions_and_logs(self):
+        for error, expected in (
+            (
+                HTTPError(API_URL, 401, PROVNYCKEL, {}, None),
+                "Bibelordets källa avvisade API-nyckeln (HTTP 401).",
+            ),
+            (
+                HTTPError(API_URL, 403, PROVNYCKEL, {}, None),
+                "Bibelordets källa avvisade API-nyckeln (HTTP 403).",
+            ),
+            (
+                HTTPError(API_URL, 500, PROVNYCKEL, {}, None),
+                "Kunde inte hämta bibelordet (HTTP 500).",
+            ),
+            (TimeoutError(PROVNYCKEL), "Kunde inte hämta bibelordet (TimeoutError)."),
+        ):
+            with self.subTest(expected=expected), patch("feed.build_opener") as opener:
+                opener.return_value.open.side_effect = error
+                with self.assertRaises(SourceError) as raised:
+                    fetch_verse(PROVNYCKEL)
+                self.assertEqual(str(raised.exception), expected)
+                self.assertIsNone(raised.exception.__context__)
+
+                with self.assertLogs(level="WARNING") as logs:
+                    self.feed.refresh(PROVNYCKEL)
+                self.assertEqual(logs.output, [f"WARNING:root:{expected}"])
+                self.assertIsNone(self.feed.entry)
+                self.assertFalse(self.path.exists())
 
     def test_verse_survives_error_and_restart_and_only_changes_guid_at_verse_change(self):
         verse = {
