@@ -99,6 +99,8 @@ def _docker():
                 sys.exit(1)
             spara(projekt, "prod3", prod)
     elif args[:2] == ["image", "inspect"]:
+        if "revision" in args[-2] and lage.get("revisionsfel"):
+            sys.exit(lage["revisionsfel"])
         print(lage.get("revision") if "revision" in args[-2] else image_id(args[-1]))
     elif args[0] == "ps":
         print(korande("stage" if "project=svky-staging" in " ".join(args) else "prod")[0])
@@ -482,6 +484,32 @@ def test_staging_vagrar_ny_image_med_aldre_driftkod(arbetsyta, tmp_path_factory)
     )
     assert git_status.returncode != 0, "timern skrev kandidatens Git-objekt till utcheckningen"
     assert PROD in (arbetsyta / ".env.staging").read_text()
+    assert " up -d " not in _dockerlogg(arbetsyta)
+
+
+@pytest.mark.parametrize(
+    ("scenario", "kod", "besked"),
+    [
+        ({}, 43, "Bygget för "),
+        ({"revision": ""}, 44, "saknar en giltig OCI-revision"),
+        ({"revisionsfel": "No such image"}, 45, "Kunde inte läsa imagens OCI-revision"),
+        ({"revisionsfel": "dial tcp: lookup docker: no such host"}, 47, "Nätfel"),
+    ],
+)
+def test_staging_anger_varfor_revisionen_inte_matchar(arbetsyta, scenario, kod, besked):
+    _commit(arbetsyta, "Driftkod före bygget", "--allow-empty")
+    head = _git(arbetsyta, "rev-parse", "--short=8", "HEAD")
+    _scenario(arbetsyta, **scenario)
+    envfil = arbetsyta / ".env.staging"
+    env_fore = envfil.read_bytes()
+    r = _kor(arbetsyta, staging=True)
+    assert r.returncode == kod, r.stdout + r.stderr
+    sparat = (arbetsyta / "steg/staging-revision.txt").read_text()
+    assert sparat.startswith(f"{kod}\n") and besked in sparat and besked in r.stdout
+    assert "Hämta driftkod" not in sparat
+    if kod == 43:
+        assert f"Bygget för {head} (Driftkod före bygget) är inte klart." in sparat
+    assert envfil.read_bytes() == env_fore
     assert " up -d " not in _dockerlogg(arbetsyta)
 
 

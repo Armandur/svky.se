@@ -1,45 +1,70 @@
 #!/usr/bin/env bash
 # Gemensamma kontroller för staginguppdatering och promotering.
 
+natfel() {
+    local fel=${1,,}
+    [[ "$fel" =~ no\ such\ host|could\ not\ resolve|temporary\ failure\ in\ name\ resolution|network\ is\ unreachable|connection\ (refused|reset|timed\ out)|i/o\ timeout|tls\ handshake\ timeout|context\ deadline\ exceeded ]]
+}
+
 commitbesked() {
-    local commit=$1 amne origin gitkatalog
+    local commit=$1 amne origin gitkatalog objektlokalt head svar
     if ! amne=$(git log -1 --format=%s "$commit" -- 2>/dev/null); then
         # Läs vid behov ämnesraden från origin i en tillfällig Git-katalog.
         # HEAD, referenser och index i utcheckningen lämnas orörda.
         gitkatalog="$TMP/amnesrad.git"
+        amne="ämnesraden gick inte att läsa"
         if origin=$(git remote get-url origin 2>/dev/null) &&
+            head=$(git rev-parse --verify HEAD) &&
+            objektlokalt=$(git rev-parse --path-format=absolute --git-path objects) &&
             git init -q --bare "$gitkatalog" &&
-            GIT_TERMINAL_PROMPT=0 timeout 10s git --git-dir="$gitkatalog" \
-                fetch -q --depth=1 --no-tags "$origin" "$commit" 2>/dev/null; then
-            amne=$(git --git-dir="$gitkatalog" log -1 --format=%s "$commit" -- 2>/dev/null) ||
-                amne="ämnesraden gick inte att läsa"
-        else
-            amne="ämnesraden gick inte att läsa"
+            printf '%s\n' "$objektlokalt" > "$gitkatalog/objects/info/alternates"; then
+            if svar=$(GIT_TERMINAL_PROMPT=0 timeout 10s git --git-dir="$gitkatalog" \
+                fetch -q --no-tags --negotiation-tip="$head" "$origin" "$commit" 2>&1); then
+                amne=$(git --git-dir="$gitkatalog" log -1 --format=%s "$commit" --)
+            elif natfel "$svar"; then
+                amne="nätfel vid läsning av ämnesraden"
+            fi
         fi
     fi
     printf '%s (%s)' "${commit:0:8}" "$amne"
 }
 
 driftrevision() {
-    local revision=$1 lage=$2 head
+    local revision=$1 lage=$2 head lokal kandidat
     [[ "$revision" =~ ^[0-9a-f]{40}$ ]] || {
         echo "Den verifierade imagen saknar en giltig OCI-revision."
-        return 1
+        return 44
     }
-    head=$(git rev-parse --verify HEAD) || return 1
+    head=$(git rev-parse --verify HEAD) || {
+        echo "Kunde inte läsa utcheckningens HEAD."
+        return 46
+    }
     [ "$head" = "$revision" ] && return 0
-    printf 'Utcheckningen har %s. Stagingkandidaten har %s. ' \
-        "$(commitbesked "$head")" "$(commitbesked "$revision")"
+    lokal=$(commitbesked "$head")
+    kandidat=$(commitbesked "$revision")
+    printf 'Utcheckningen har %s. Stagingkandidaten har %s. ' "$lokal" "$kandidat"
     if [ "$lage" = "promotering" ]; then
         if git merge-base --is-ancestor "$revision" "$head" 2>/dev/null; then
             echo "Utcheckningen ligger före staging. Uppdatera och prova staging före promotering."
         else
             echo "Synka utcheckningen och staging till samma commit före promotering."
         fi
-    else
-        echo "Kör Hämta driftkod och försök sedan uppdatera staging igen."
+        return 1
     fi
-    return 1
+    local -a historik=(git)
+    if ! git cat-file -e "$revision^{commit}" 2>/dev/null && [ -d "$TMP/amnesrad.git" ]; then
+        historik=(git --git-dir="$TMP/amnesrad.git")
+    fi
+    if "${historik[@]}" merge-base --is-ancestor "$head" "$revision" 2>/dev/null; then
+        echo "Kör Hämta driftkod och försök sedan uppdatera staging igen."
+        return 42
+    fi
+    if "${historik[@]}" merge-base --is-ancestor "$revision" "$head" 2>/dev/null; then
+        echo "Bygget för $lokal är inte klart. Vänta, timern försöker igen."
+        return 43
+    fi
+    echo "Kunde inte visa att utcheckningen och imagen följer samma historik. Kontrollera driftkoden."
+    return 46
 }
 
 # Läs de faktiska filerna och jämför med Git, inklusive arbetskopian.

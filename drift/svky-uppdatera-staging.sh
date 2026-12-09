@@ -59,7 +59,61 @@ notis() {
         -d "$1" "$NTFY_URL/$topic" > /dev/null || true
 }
 
-NY=$(drift/svky-digest.sh "$TAGG")
+TMP=$(mktemp -d)
+MILJOTMP=
+BYTER_ENV=0
+FEL="Staginguppdateringen avbröts."
+avsluta() {
+    local kod=$? miljodigest korande
+    trap - EXIT
+    trap '' INT TERM
+    if [ "$BYTER_ENV" = 1 ]; then
+        miljodigest=$(grep -m1 '^SVKY_IMAGE=' "$ENVFIL" | cut -d= -f2-) || miljodigest="okänd"
+        korande=$(observerad_version "$PROJEKT" 2>/dev/null) || korande="kunde inte läsa appcontainern"
+        logga "FEL: $FEL"
+        logga "$ENVFIL anger $miljodigest. Docker visar $korande."
+        if [ -f "$ENVFIL.forra" ]; then logga "Föregående env finns i $ENVFIL.forra."; fi
+        notis "Staginguppdateringen misslyckades. Läget finns i journalen." alert
+    fi
+    if [ -n "$MILJOTMP" ]; then rm -f "$MILJOTMP"; fi
+    rm -rf "$TMP"
+    exit "$kod"
+}
+trap avsluta EXIT
+trap 'FEL="Staginguppdateringen avbröts av en signal."; logga "$FEL"; exit 1' INT TERM
+
+# Driftytan läser beskedet för samma exitkod som systemd rapporterar.
+avvisa_revision() {
+    local kod=$1 besked=$2 katalog=${SVKY_STEGKATALOG:-/var/lib/svky/steg} fil
+    logga "AVVISAD: $besked"
+    if mkdir -p "$katalog" && fil=$(mktemp "$katalog/.staging-revision.XXXXXX"); then
+        if ! { printf '%s\n%s\n' "$kod" "$besked" > "$fil" &&
+            chmod 644 "$fil" && mv -f "$fil" "$katalog/staging-revision.txt"; }; then
+            rm -f "$fil"
+        fi
+    fi
+    exit "$kod"
+}
+
+hamtningsfel() {
+    printf '%s\n' "$2" >&2
+    if natfel "$2"; then
+        avvisa_revision 47 "$1 Nätfel vid kontakt med Docker eller registret."
+    fi
+    avvisa_revision 45 "$1"
+}
+
+kontrollera_revision() {
+    local besked
+    if ! COMMIT=$(image_revision "$NY" 2>"$TMP/hamtningsfel"); then
+        hamtningsfel "Kunde inte läsa imagens OCI-revision." "$(cat "$TMP/hamtningsfel")"
+    fi
+    besked=$(driftrevision "$COMMIT" staging) || avvisa_revision "$?" "$besked"
+}
+
+if ! NY=$(drift/svky-digest.sh "$TAGG" 2>"$TMP/hamtningsfel"); then
+    hamtningsfel "Kunde inte slå upp stagingimagen." "$(cat "$TMP/hamtningsfel")"
+fi
 
 NUVARANDE=$(grep -m1 '^SVKY_IMAGE=' "$ENVFIL" 2>/dev/null | cut -d= -f2- || true)
 COMPOSE_ARGS=(--project-directory "$ARBETSKATALOG" -p "$PROJEKT" -f "$COMPOSE" --env-file "$ENVFIL")
@@ -69,6 +123,7 @@ if [ "$NY" = "$NUVARANDE" ]; then
     if [ -n "$ID" ] &&
         [ "$(docker inspect --format '{{.State.Running}} {{.Config.Image}}' "$ID")" = "true $NY" ] &&
         appens_wal "$ID"; then
+        kontrollera_revision
         exit 0
     fi
     logga "Env-filen anger $NY. Staging behöver starta om för att köra imagen med WAL."
@@ -137,52 +192,20 @@ if ! rm -f "$OSIGNERAD_FIL"; then
     exit 1
 fi
 
-TMP=$(mktemp -d)
-MILJOTMP=
-BYTER_ENV=0
-FEL="Staginguppdateringen avbröts."
-avsluta() {
-    local kod=$? miljodigest korande
-    trap - EXIT
-    trap '' INT TERM
-    if [ "$BYTER_ENV" = 1 ]; then
-        miljodigest=$(grep -m1 '^SVKY_IMAGE=' "$ENVFIL" | cut -d= -f2-) || miljodigest="okänd"
-        korande=$(observerad_version "$PROJEKT" 2>/dev/null) || korande="kunde inte läsa appcontainern"
-        logga "FEL: $FEL"
-        logga "$ENVFIL anger $miljodigest. Docker visar $korande."
-        if [ -f "$ENVFIL.forra" ]; then logga "Föregående env finns i $ENVFIL.forra."; fi
-        notis "Staginguppdateringen misslyckades. Läget finns i journalen." alert
-    fi
-    if [ -n "$MILJOTMP" ]; then rm -f "$MILJOTMP"; fi
-    rm -rf "$TMP"
-    exit "$kod"
-}
-trap avsluta EXIT
-trap 'FEL="Staginguppdateringen avbröts av en signal."; logga "$FEL"; exit 1' INT TERM
-
-if ! docker pull -q "$NY"; then
-    logga "AVVISAD: kunde inte hämta $NY. $ENVFIL och stagingappen är oförändrade."
-    exit 1
+if ! docker pull -q "$NY" 2>"$TMP/hamtningsfel"; then
+    hamtningsfel "Kunde inte hämta stagingimagen." "$(cat "$TMP/hamtningsfel")"
 fi
-COMMIT=$(image_revision "$NY") || exit 1
-# Driftytan visar ett särskilt besked för exitkod 42.
-if ! KONTROLL=$(driftrevision "$COMMIT" staging); then
-    logga "AVVISAD: $KONTROLL"
-    exit 42
-fi
+kontrollera_revision
 for fil in svky-uppdatera-staging.sh svky-driftskontroll.sh svky-verifiera.sh svky-digest.sh; do
     if ! KONTROLL=$(fast_driftfil "$COMMIT" "drift/$fil" "$TMP/$fil"); then
-        logga "AVVISAD: $KONTROLL"
-        exit 42
+        avvisa_revision 46 "$KONTROLL"
     fi
 done
 if ! KONTROLL=$(fast_driftfil "$COMMIT" "$COMPOSE" "$TMP/staging.yml"); then
-    logga "AVVISAD: $KONTROLL"
-    exit 42
+    avvisa_revision 46 "$KONTROLL"
 fi
 if ! cmp -s "$SKRIPT" "$TMP/svky-uppdatera-staging.sh"; then
-    logga "AVVISAD: det körande staginguppdaterarskriptet avviker från kandidatens commit."
-    exit 42
+    avvisa_revision 46 "Det körande staginguppdaterarskriptet avviker från kandidatens commit."
 fi
 
 COMPOSE_ARGS=(--project-directory "$ARBETSKATALOG" -p "$PROJEKT" -f "$TMP/staging.yml" --env-file "$ENVFIL")
@@ -190,10 +213,7 @@ if ! KONTROLL=$(SVKY_IMAGE="$NY" compose_appkontroll "$NY" "$ARBETSKATALOG/data-
     logga "AVVISAD: $KONTROLL"
     exit 1
 fi
-if ! KONTROLL=$(driftrevision "$COMMIT" staging); then
-    logga "AVVISAD: $KONTROLL"
-    exit 42
-fi
+KONTROLL=$(driftrevision "$COMMIT" staging) || avvisa_revision "$?" "$KONTROLL"
 IMAGE_ID=$(docker image inspect --format '{{.Id}}' "$NY")
 
 MILJOTMP=$(mktemp "$ENVFIL.XXXXXX")

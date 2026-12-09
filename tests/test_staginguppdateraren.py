@@ -36,12 +36,19 @@ def arbetsyta(tmp_path):
         f"SECRET_KEY=prov\nSVKY_IMAGE={GAMMAL}\nBASE_URL=https://exempel\n"
     )
     (tmp_path / "docker-compose.staging.yml").write_text("services: {}\n")
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    subprocess.run(
+        ["git", "-c", "user.name=Prov", "-c", "user.email=prov@example.net",
+         "commit", "-qm", "Driftkod", "--allow-empty"], cwd=tmp_path, check=True
+    )
+    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=tmp_path, text=True).strip()
     (tmp_path / "bin").mkdir()
     docker = tmp_path / "bin/docker"
     docker.write_text(f"""#!/usr/bin/env bash
 case "$1" in
     compose) echo staging ;;
     inspect) echo "true {GAMMAL}" ;;
+    image) echo "{revision}" ;;
     exec) exit 0 ;;
     *) exit 1 ;;
 esac
