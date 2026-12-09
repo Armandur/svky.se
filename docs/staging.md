@@ -280,17 +280,17 @@ alltså ingen, avsättning sker i adminytan där den syns i audit-loggen.
 
 ## Driftytan
 
-Visar läget. **Kan ingenting** - knappar hör till TASK-1689 och TASK-1692, och
-de kräver sudoers-rader som ska läggas när det finns något att trycka på.
+Driftytan visar läget och köar begäranden. Samlaren kör varje minut som `rasmus`.
+Den frågar Docker och systemd och skriver `/var/lib/svky/lage.json`.
+Driftytan läser lägesfilen och har skrivåtkomst till begärankatalogen.
 
-Två delar, och delningen är en säkerhetsegenskap:
-
-- `drift/svky-samla-lage.sh` kör som `rasmus` via en timer varje minut, frågar
-  Docker och systemd, och skriver `/var/lib/svky/lage.json`.
-- `drift/svky-driftyta.py` läser BARA den filen. Ingen dockersocket, ingen
-  systemctl, inga hemligheter. Att läsa vad som körs kräver dockersocketen, och
-  den som når den kan allt med varje container - alltså rotekvivalent. Den yta
-  någon surfar mot ska inte ha det.
+När du godkänner eller återkallar ett tjänstemål skriver driftytan mål-ID:t i en markörfil.
+Filnamnet avgör vilken av två fasta åtgärder systemd startar.
+Jobbet kör som `rasmus` och kontrollerar att mål-ID:t står i lägesfilen.
+Vid godkännande läser jobbet containerns etiketter på nytt och använder publicerarens regler.
+Jobbet hittar registerkatalogen via stagingpublicerarens skrivskyddade montering på `/mal`.
+Det ersätter `mal.json` atomärt och skriver resultatet. Systemd städar markören och startar samlaren.
+Driftytan visar sedan kvittot. Flödet kräver inga nya sudoers-rader.
 
 Installera:
 
@@ -331,16 +331,21 @@ gjordes. Det inträffade 2026-09-07: `StartLimitIntervalSec`-fixen kopierades
 aldrig till `/etc/systemd/system/`, `reset-failed` tog bort varningen, och
 knapparna kunde dö tyst igen medan sidan såg frisk ut.
 
-Rulla ut efter en hämtning:
+Rulla ut efter en hämtning. Följ körlistan när driftytan eller dess enheter har ändrats.
 
 ```sh
 cd ~/svk-short && git pull
-sudo install -m 755 drift/svky-driftyta.py /usr/local/bin/svky-driftyta
-sudo cp drift/systemd/*.service drift/systemd/*.timer drift/systemd/*.path \
-  /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl restart svky-driftyta.service
+sudo drift/svky-rulla-ut-drift.sh
+sudo systemctl start svky-samla-lage.service
+systemctl is-active svky-driftyta.service \
+  svky-begaran-godkann-mal.path svky-begaran-aterkalla-mal.path
 ```
+
+Utrullningsskriptet installerar kopian i `/usr/local/bin`.
+Det kopierar tjänstemålets två path-enheter och deras gemensamma tjänstemall.
+Det ger registerjobbet rätt att nå markörerna i den befintliga begärankatalogen.
+Skriptet läser om systemd, aktiverar path-enheterna och startar om driftytan.
+Kontrollera att alla tre enheter är `active` innan du provar **Tjänstemål i staging**.
 
 Det finns **två knappar** för det här på driftytan:
 

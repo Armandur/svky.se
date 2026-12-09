@@ -1,0 +1,18 @@
+[Unit]
+Description=Hantera en begäran om ett tjänstemål (%i)
+After=docker.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+User=rasmus
+WorkingDirectory=/home/rasmus/svk-short
+ExecStart=/usr/bin/python3 -m drift.tjansteproxy.driftmal %i
+TimeoutStartSec=50
+NoNewPrivileges=true
+ProtectSystem=full
+PrivateTmp=yes
+# Markören ligger kvar tills jobbet är klart. Bara systemd städar den och
+# startar samlaren, via två fasta kommandon. Jobbet kör som rasmus.
+ExecStopPost=+/usr/bin/rm -f /var/lib/svky/begaran/%i
+ExecStopPost=+/usr/bin/systemctl start --no-block svky-samla-lage.service

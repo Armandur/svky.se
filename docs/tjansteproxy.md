@@ -8,7 +8,7 @@ Stagingens apphälsa och Mailpit behåller sina befintliga loopbackportar.
 
 1. Skapa en katalog som drift äger. Sätt `SVKY_STAGING_TARGETS_DIR` till katalogens sökväg i `.env.staging`.
 
-2. Skriv `mal.json` i katalogen. Använd `{}` om drift ännu saknar godkända mål.
+2. Ge användaren `rasmus` skrivåtkomst till katalogen. Jobbet skapar `mal.json` vid det första godkännandet.
 
 3. Ange stagingens publika ursprung i `BASE_URL`. Ta med porten som Tailscale Serve använder.
 
@@ -28,29 +28,34 @@ Staging-Caddy skickar anslutningens adress till appen för rate limiting. Med Ta
 
 Anslut målcontainern till stagingens interna Compose-nät `svky-staging_tjanster`. Ge containern ett unikt DNS-alias på nätet.
 Publicera ingen värdport för målet. Välj en hälsoväg som kan svara utan inloggning.
-Ge varje publik väg en fast omskrivning. Låt `/` i registret stå för själva prefixet, till exempel `/bibelord`.
+Ange målets uppgifter som etiketter i tjänstens Compose-fil. Följande exempel visar ett mål med två publika vägar.
 
-```json
-{
-  "provmal": {
-    "namn": "Tjänst för stagingprovet",
-    "vard": "provmal-http",
-    "port": 8080,
-    "halsovag": "/healthz",
-    "publika_vagar": {
-      "/": "/widget",
-      "/rss.xml": "/rss.xml",
-      "/revision": "/widget/revision",
-      "/font.woff2": "/assets/font.woff2"
-    },
-    "cors": ["/revision", "/font.woff2"]
-  }
-}
+```yaml
+labels:
+  se.svky.mal.id: provmal
+  se.svky.mal.namn: Tjänst för stagingprovet
+  se.svky.mal.vard: provmal-http
+  se.svky.mal.port: "8080"
+  se.svky.mal.halsovag: /healthz
+  se.svky.mal.publika_vagar: '{"/":"/widget","/revision":"/widget/revision"}'
+  se.svky.mal.cors: '["/revision"]'
 ```
 
-Byt ut hela `mal.json` atomärt. Skriv den nya filen bredvid den gamla och byt namn inom samma katalog.
-Ta bort mål-ID:t ur filen för att återkalla godkännandet. Publiceraren tar bort målets vägar vid nästa avstämning.
-Om drift godkänner mål-ID:t igen kan en kvarstående önskad revision publicera målet på nytt.
+Ge varje publik väg en fast omskrivning. Nyckeln `/` står för själva prefixet, till exempel `/bibelord`.
+Ange CORS som en JSON-lista. Utelämna etiketten om tjänsten saknar resurser som behöver CORS.
+Bibelords fullständiga exempel finns i [bibelord-rss/compose.staging.yml](../bibelord-rss/compose.staging.yml).
+
+1. Starta tjänsten med `docker compose up -d` och öppna **Tjänstemål i staging** i driftytan.
+2. Vänta tills målet dyker upp. Samlaren läser tjänstenätet varje minut.
+3. Granska värdnamn, port och publika vägar. Klicka på **Godkänn** och läs kvittot under **Senaste begäran**.
+4. Förhandsvisa och aktivera en tjänsteväg i stagingadmin med det godkända mål-ID:t.
+
+Använd **Återkalla** för att ta bort ett godkännande. Publiceraren tar då bort målets vägar vid nästa avstämning.
+Om containern försvinner visar driftytan att den saknas. Godkännandet ligger kvar tills du återkallar det.
+Om etiketterna ändras visar ytan båda uppsättningarna. Återkalla godkännandet innan du godkänner de nya uppgifterna.
+Om du godkänner ett mål-ID igen kan en kvarstående önskad revision publicera målet på nytt.
+Jobbet kräver en körande stagingpublicerare med en skrivskyddad bindmontering på `/mal`.
+Följ [körlistan för driftkoden](staging.md#driftkoden-når-servern-för-hand) före första godkännandet.
 
 Om Caddys admin-API är otillgängligt rapporterar publiceraren att den aktiva konfigurationen är okänd.
 Vid en brådskande återkallelse kan drift stoppa målcontainern.
@@ -138,7 +143,7 @@ Den öppna widgeten hämtade revisionen med `Origin: null` och visade nästa pro
 5. Drift startar stagingprofilens Caddy och publicerare. Det skapar målnätet `svky-staging_tjanster`.
 6. Drift bygger och startar Bibelord med kommandot nedan. Tjänsten behöver utgående DNS och HTTPS på port 443 till `www.svenskakyrkan.se`.
    Det separata källnätet ger utgående trafik. Målcontainern publicerar ingen värdport.
-7. Drift lägger in målet nedan genom att ersätta `mal.json` atomärt. Behåll andra godkända mål i filen.
+7. Drift granskar och godkänner `bibelord-rss` i driftytan.
 8. Drift kontrollerar appens `/healthz` på Caddys loopbackport och Bibelords hälsa i publicerarens statusfil.
    Drift pekar sedan om Tailscale Serve på 8443 till den porten. Mailpit behåller sin port.
 9. En stagingadmin förhandsvisar och aktiverar prefixet `bibelord` med mål-ID `bibelord-rss`. Rasmus provar länkarna över tailnet.
@@ -152,39 +157,12 @@ docker compose -p svky-staging -f docker-compose.staging.yml --env-file .env.sta
 docker compose -f bibelord-rss/compose.staging.yml up -d --build
 ```
 
-Efter registerbytet och hälsokontrollen pekar drift Serve till Caddy. Exemplet använder Caddys loopbackport 8003.
+Efter godkännandet och hälsokontrollen pekar drift Serve till Caddy. Exemplet använder Caddys loopbackport 8003.
 
 ```sh
 curl -fsS http://127.0.0.1:8003/healthz
 sudo tailscale serve --bg --https=8443 http://127.0.0.1:8003
 sudo tailscale serve status
-```
-
-```json
-{
-  "bibelord-rss": {
-    "namn": "Dagens bibelord",
-    "vard": "bibelord-rss",
-    "port": 8080,
-    "halsovag": "/healthz",
-    "publika_vagar": {
-      "/": "/widget",
-      "/rss.xml": "/rss.xml",
-      "/widget/revision": "/widget/revision",
-      "/widget-assets/widget.css": "/widget-assets/widget.css",
-      "/widget-assets/widget.js": "/widget-assets/widget.js",
-      "/widget-assets/screen-refresh.js": "/widget-assets/screen-refresh.js",
-      "/widget-assets/Spectral-Regular.ttf": "/widget-assets/Spectral-Regular.ttf",
-      "/widget-assets/Spectral-Italic.ttf": "/widget-assets/Spectral-Italic.ttf",
-      "/widget-assets/OFL.txt": "/widget-assets/OFL.txt"
-    },
-    "cors": [
-      "/widget/revision",
-      "/widget-assets/Spectral-Regular.ttf",
-      "/widget-assets/Spectral-Italic.ttf"
-    ]
-  }
-}
 ```
 
 Vid källfel behåller Bibelord den senaste giltiga versen. Om nyckeln saknas i miljön loggar tjänsten det och hoppar över källanropen.
