@@ -56,6 +56,8 @@ Om Caddys admin-API är otillgängligt rapporterar publiceraren att den aktiva k
 Vid en brådskande återkallelse kan drift stoppa målcontainern.
 
 Caddy skickar GET och HEAD till de godkända vägarna och bevarar frågeparametrar. Övriga anrop inom prefixet får 404.
+Caddy matchar sökvägar utan hänsyn till skiftläge och avkodar `%2f` i prefixet.
+Den fasta omskrivningen skickar alltid driftens godkända sökväg till målet, oavsett hur besökaren skrev den publika adressen.
 Caddy filtrerar sessionsuppgifter och sätter en CSP-sandlåda som ger widgeten en opak origin. Den avvisar omdirigeringar från målet.
 Lista publika resurser som behöver anonyma CORS-svar under `cors`. Det gäller till exempel webbtypsnitt och revisionsanrop.
 Skript, stilmallar, bilder, typsnitt och revisionsanrop behöver använda vägar under det valda prefixet.

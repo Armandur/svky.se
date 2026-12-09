@@ -12,6 +12,7 @@ from app.main import app
 from app.namnkatalog import reservera_tjanstenamn
 from app.tjansterevision import Tjanstevag, las_onskad_revision, spara_onskad_revision
 from drift.tjansteproxy.publicerare import Publicerare
+from drift.tjansteproxy.regler import las_malregister
 
 _BAS = {"apps": {"http": {"servers": {"srv0": {"routes": []}}}}}
 _MAL = {
@@ -130,19 +131,53 @@ def test_aterkallat_mal_tas_bort_ur_reservvagen(publicerare):
     assert "/annat" in json.dumps(publicerare.caddy.config)
 
 
+_INTERN_VAG = "En intern väg får inte ingå i det publika gränssnittet."
+_OGILTIG_VAG = "Målet behöver exakta publika vägar och omskrivningar."
+_OGILTIG_PORT = "Målet behöver en giltig port."
+_OGILTIG_VARD = "Målet behöver ett internt tjänstenamn."
+
+
+def _med_omskrivning(vag):
+    return {"publika_vagar": {**_MAL["publika_vagar"], "/": vag}}
+
+
 @pytest.mark.parametrize(
-    "data",
+    "andring, forvantat_fel",
     [
-        {**_MAL, "vard": "other:80"},
-        {**_MAL, "publika_vagar": {"/": "/admin"}},
-        {**_MAL, "publika_vagar": {"/": "/healthz"}},
-        {**_MAL, "publika_vagar": {"/": "/widget", "/assets/*": "/widget"}},
+        pytest.param(_med_omskrivning("/admin"), _INTERN_VAG, id="intern-admin"),
+        pytest.param(_med_omskrivning("/Admin"), _INTERN_VAG, id="intern-versalt"),
+        pytest.param(_med_omskrivning("/internal/x"), _INTERN_VAG, id="intern-undervag"),
+        pytest.param(_med_omskrivning("/metrics"), _INTERN_VAG, id="intern-matvarden"),
+        pytest.param(_med_omskrivning("/healthz"), _INTERN_VAG, id="intern-halsovag"),
+        pytest.param(_med_omskrivning("/a/../admin"), _OGILTIG_VAG, id="syntax-punktsegment"),
+        pytest.param(_med_omskrivning("/a*"), _OGILTIG_VAG, id="syntax-jokertecken"),
+        pytest.param(_med_omskrivning("/%2e"), _OGILTIG_VAG, id="syntax-procentkodning"),
+        pytest.param(_med_omskrivning("?"), _OGILTIG_VAG, id="syntax-fragetecken"),
+        pytest.param(_med_omskrivning("{placeholder}"), _OGILTIG_VAG, id="syntax-platshallare"),
+        pytest.param(_med_omskrivning("//evil"), _OGILTIG_VAG, id="syntax-dubbla-snedstreck"),
+        pytest.param(
+            {"publika_vagar": {**_MAL["publika_vagar"], "/assets/*": "/widget"}},
+            _OGILTIG_VAG,
+            id="syntax-publik-vag",
+        ),
+        pytest.param({"port": 0}, _OGILTIG_PORT, id="port-noll"),
+        pytest.param({"port": True}, _OGILTIG_PORT, id="port-boolesk"),
+        pytest.param({"port": "80"}, _OGILTIG_PORT, id="port-text"),
+        pytest.param({"halsovag": "healthz"}, "Målet behöver en giltig hälsoväg.", id="halsovag"),
+        pytest.param({"vard": "svky"}, _OGILTIG_VARD, id="driftvard-svky"),
+        pytest.param({"vard": "localhost"}, _OGILTIG_VARD, id="driftvard-localhost"),
+        pytest.param({"vard": "other:80"}, _OGILTIG_VARD, id="vardsyntax-kolon"),
+        pytest.param({"vard": "other.example"}, _OGILTIG_VARD, id="vardsyntax-punkt"),
     ],
 )
-def test_ogiltigt_driftregister_stanger_publicerade_vagar(publicerare, data):
+def test_ogiltigt_driftregister_stanger_publicerade_vagar(publicerare, andring, forvantat_fel):
     _revision(0, Tjanstevag(1, "bibelord", "primar"))
     assert publicerare.stam_av()["tillampad_revision"] == 1
-    publicerare.register.write_text(json.dumps({"primar": data}))
+    publicerare.register.write_text(json.dumps({"primar": {**_MAL, **andring}}))
+    with pytest.raises(ValueError) as fel:
+        las_malregister(publicerare.register)
+    assert str(fel.value) == "Mål primar har en ogiltig konfiguration."
+    assert str(fel.value.__cause__) == forvantat_fel
     status = publicerare.stam_av()
     assert status["fel"] == ["Kunde inte läsa målregistret."]
     assert status["aktiva_vagar"] == []
