@@ -12,7 +12,7 @@ Stagingens apphälsa och Mailpit behåller sina befintliga loopbackportar.
 
 3. Ange stagingens publika ursprung i `BASE_URL`. Ta med porten som Tailscale Serve använder.
 
-4. Välj en ledig loopbackport i `SVKY_STAGING_CADDY_PORT`. Förvalet är 8002.
+4. Välj en ledig loopbackport i `SVKY_STAGING_CADDY_PORT`. Förvalet är 8003, eftersom driftytan har 8002.
 
 5. Starta `caddy-tjanster` och `publicerare` med Compose-profilen `tjansteproxy` när stagingprovet har klartecken.
 
@@ -152,11 +152,11 @@ docker compose -p svky-staging -f docker-compose.staging.yml --env-file .env.sta
 docker compose -f bibelord-rss/compose.staging.yml up -d --build
 ```
 
-Efter registerbytet och hälsokontrollen pekar drift Serve till Caddy. Exemplet använder Caddys loopbackport 8002.
+Efter registerbytet och hälsokontrollen pekar drift Serve till Caddy. Exemplet använder Caddys loopbackport 8003.
 
 ```sh
-curl -fsS http://127.0.0.1:8002/healthz
-sudo tailscale serve --bg --https=8443 http://127.0.0.1:8002
+curl -fsS http://127.0.0.1:8003/healthz
+sudo tailscale serve --bg --https=8443 http://127.0.0.1:8003
 sudo tailscale serve status
 ```
 

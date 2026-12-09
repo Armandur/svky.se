@@ -69,7 +69,7 @@ services:
     image: caddy:2-alpine
     command: ["caddy", "run", "--config", "/etc/caddy/Caddyfile.staging", "--adapter", "caddyfile"]
     ports:
-      - "127.0.0.1:${SVKY_STAGING_CADDY_PORT:-8002}:8000"
+      - "127.0.0.1:${SVKY_STAGING_CADDY_PORT:-8003}:8000"
     volumes:
       - ./Caddyfile.staging:/etc/caddy/Caddyfile.staging:ro
       - caddy_admin:/run/svky-caddy
