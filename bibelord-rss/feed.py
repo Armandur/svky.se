@@ -14,7 +14,7 @@ from string import Template
 from threading import Thread
 from time import sleep
 from urllib.error import HTTPError
-from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.parse import parse_qs, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 from uuid import NAMESPACE_URL, uuid4, uuid5
 from xml.etree import ElementTree as ET
@@ -56,6 +56,10 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
+class SourceError(ValueError):
+    pass
+
+
 def require_text(value):
     if not isinstance(value, str) or not value.strip() or INVALID_XML.search(value):
         raise ValueError("Källfältet saknar giltig text.")
@@ -82,13 +86,32 @@ def validate_verse(payload):
 
 
 def fetch_verse(api_key):
-    query = urlencode({"apikey": api_key})
-    request = Request(f"{API_URL}?{query}", headers={"Accept": "application/json"})
-    with build_opener(NoRedirect()).open(request, timeout=10) as response:
-        body = response.read(MAX_RESPONSE_BYTES + 1)
+    request = Request(API_URL, headers={"Accept": "application/json"})
+    request.add_unredirected_header("SvkAuthSvc-ApiKey", api_key)
+    try:
+        with build_opener(NoRedirect()).open(request, timeout=10) as response:
+            body = response.read(MAX_RESPONSE_BYTES + 1)
+    except HTTPError as error:
+        if error.code in (401, 403):
+            message = f"Bibelordets källa avvisade API-nyckeln (HTTP {error.code})."
+        else:
+            message = f"Kunde inte hämta bibelordet (HTTP {error.code})."
+        error.close()
+    except (OSError, HTTPException, ValueError) as error:
+        message = f"Kunde inte hämta bibelordet ({type(error).__name__})."
+    else:
+        return _parse_verse(body)
+    raise SourceError(message)
+
+
+def _parse_verse(body):
     if len(body) > MAX_RESPONSE_BYTES:
-        raise ValueError("Källsvaret är för stort.")
-    return validate_verse(json.loads(body))
+        raise SourceError("Källsvaret är för stort.")
+    try:
+        return validate_verse(json.loads(body))
+    except (ValueError, TypeError, KeyError, IndexError, RecursionError):
+        pass
+    raise SourceError("Källsvaret saknar ett giltigt bibelord.")
 
 
 def render_rss(entry, variant):
@@ -152,6 +175,9 @@ class Feed:
             temporary = self.path.with_suffix(".tmp")
             temporary.write_text(json.dumps(entry, ensure_ascii=False), encoding="utf-8")
             temporary.replace(self.path)
+        except SourceError as error:
+            logging.warning("%s", error)
+            return
         except (
             OSError,
             HTTPException,
@@ -161,13 +187,12 @@ class Feed:
             IndexError,
             RecursionError,
         ) as error:
-            reason = f"HTTP {error.code}" if isinstance(error, HTTPError) else type(error).__name__
-            logging.warning("Kunde inte uppdatera bibelordet (%s).", reason)
+            logging.warning("Kunde inte uppdatera bibelordet (%s).", type(error).__name__)
             return
         self.entry = entry
         self.xml = xml
         if changed:
-            logging.info("Publicerade bibelordet för %s.", verse["reference"])
+            logging.info("Publicerade ett nytt bibelord.")
 
     def poll(self, api_key):
         while True:
