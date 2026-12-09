@@ -27,6 +27,7 @@ from app.swish import (
     Swishfel,
     applank,
     kodstrang,
+    rensa_mottagare,
     valj_format,
 )
 from app.swishtext import lastext
@@ -39,8 +40,10 @@ def _format_ur_fragan(request: Request) -> str:
     return valj_format(request.query_params.get("format"))
 
 
-def _kodstrang(betalning: Swishbetalning, kodformat: str) -> str:
-    return kodstrang(betalning, kodformat)
+def _applank(betalning: Swishbetalning) -> str | None:
+    if len(betalning.mottagare) == 7:
+        return None
+    return applank(betalning)
 
 
 def _kodfraga(request: Request) -> str:
@@ -65,19 +68,21 @@ def _ur_fragan(request: Request) -> tuple[Swishbetalning | None, str | None]:
     ärende. Det är billigare än att spara utkast åt någon.
     """
     fraga = request.query_params
-    if not fraga.get("mottagare"):
+    mottagare = fraga.get("mottagare", "").strip()
+    if not mottagare:
         return None, None
 
-    betalning = Swishbetalning(
-        mottagare=fraga.get("mottagare", ""),
-        belopp=(fraga.get("belopp") or "").strip() or None,
-        meddelande=(fraga.get("meddelande") or "").strip() or None,
-        redigerbar_mottagare=fraga.get("fri_mottagare") == "1",
-        redigerbart_belopp=fraga.get("fritt_belopp") == "1",
-        redigerbart_meddelande=fraga.get("fritt_meddelande") == "1",
-    )
     try:
-        _kodstrang(betalning, _format_ur_fragan(request))
+        betalning = Swishbetalning(
+            mottagare=rensa_mottagare(mottagare, tillat_90_nummer=True),
+            belopp=(fraga.get("belopp") or "").strip() or None,
+            meddelande=(fraga.get("meddelande") or "").strip() or None,
+            redigerbar_mottagare=fraga.get("fri_mottagare") == "1",
+            redigerbart_belopp=fraga.get("fritt_belopp") == "1",
+            redigerbart_meddelande=fraga.get("fritt_meddelande") == "1",
+            tillat_90_nummer=True,
+        )
+        kodstrang(betalning, _format_ur_fragan(request))
     except Swishfel as fel:
         return None, str(fel)
     return betalning, None
@@ -97,7 +102,7 @@ async def swish_kod_png(request: Request):
 
     return Response(
         content=qr.png(
-            _kodstrang(betalning, _format_ur_fragan(request)), symbol_installning=qr.SWISH
+            kodstrang(betalning, _format_ur_fragan(request)), symbol_installning=qr.SWISH
         ),
         media_type="image/png",
         headers={
@@ -116,7 +121,7 @@ async def swish_kod_svg(request: Request):
 
     return Response(
         content=qr.svg(
-            _kodstrang(betalning, _format_ur_fragan(request)), symbol_installning=qr.SWISH
+            kodstrang(betalning, _format_ur_fragan(request)), symbol_installning=qr.SWISH
         ),
         media_type="image/svg+xml",
         headers={
@@ -134,17 +139,13 @@ async def swish_data(request: Request):
     aldrig räkna fram en kodsträng i webbläsaren: gör den det finns formatet
     på två ställen, och den dagen app/swish.py rättas glider de isär.
 
-    `lage` säger vad panelen ska visa. "tom" är inte ett fel - det är en
-    halvifylld blankett, och den ska inte skälla på någon som skriver.
-
-    Ett halvskrivet Swish-nummer är därför alltid "tom", aldrig "fel". Utan
-    den regeln möts den som skrivit sin första siffra av ett felmeddelande
-    om beloppet, eftersom kontrollen av beloppet ligger före rensningen av
-    numret. Fler än tio siffror är däremot ett riktigt fel: då har man
-    skrivit färdigt och skrivit fel.
+    `lage` styr resultatpanelen. Ett halvskrivet nummer ger tomläge medan
+    användaren skriver. För nummer som börjar på 90 prövar vi redan vid
+    sju siffror. Bildrutterna kräver alltid ett fullständigt, giltigt nummer.
     """
     siffror = "".join(t for t in request.query_params.get("mottagare", "") if t.isdigit())
-    if len(siffror) < 10:
+    minsta_langd = 7 if siffror.startswith("90") else 10
+    if len(siffror) < minsta_langd:
         return JSONResponse({"lage": "tom", "fel": None, "kodstrang": None, "applank": None})
 
     betalning, fel = _ur_fragan(request)
@@ -157,8 +158,8 @@ async def swish_data(request: Request):
         {
             "lage": "ok",
             "fel": None,
-            "kodstrang": _kodstrang(betalning, _format_ur_fragan(request)),
-            "applank": applank(betalning),
+            "kodstrang": kodstrang(betalning, _format_ur_fragan(request)),
+            "applank": _applank(betalning),
             "mottagare": betalning.mottagare,
             "lastext": lastext(betalning, _format_ur_fragan(request)),
         }
@@ -177,8 +178,8 @@ async def generator(request: Request):
             "user": get_current_user(request),
             "betalning": betalning,
             "fel": fel,
-            "applank": applank(betalning) if betalning else None,
-            "kodstrang": _kodstrang(betalning, _format_ur_fragan(request)) if betalning else None,
+            "applank": _applank(betalning) if betalning else None,
+            "kodstrang": kodstrang(betalning, _format_ur_fragan(request)) if betalning else None,
             "lastext": lastext(betalning, _format_ur_fragan(request)) if betalning else None,
             "form": dict(request.query_params),
             "kodformat": _format_ur_fragan(request),

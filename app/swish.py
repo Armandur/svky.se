@@ -13,8 +13,8 @@ ursprungliga underlaget.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
-from urllib.parse import quote, urlencode
+from dataclasses import dataclass, field, replace
+from urllib.parse import quote, quote_plus, urlencode
 
 # Vad betalaren får ändra i appen efter skanning. Bit satt betyder REDIGERBAR,
 # alltså tvärtom mot vad namnet "lock" antyder. Utelämnad mask tolkas som 0,
@@ -51,6 +51,7 @@ class Swishbetalning:
     redigerbar_mottagare: bool = False
     redigerbart_belopp: bool = False
     redigerbart_meddelande: bool = False
+    tillat_90_nummer: bool = field(default=False, kw_only=True)
 
     def normaliserad(self) -> Swishbetalning:
         """Samma betalning med fälten på sin lagringsform.
@@ -60,13 +61,11 @@ class Swishbetalning:
         lapp. Anropas före den sparas, aldrig i kodningen: qr_strang() och
         applank() normaliserar redan var för sig.
         """
-        return Swishbetalning(
-            mottagare=_rensa_mottagare(self.mottagare),
+        return replace(
+            self,
+            mottagare=rensa_mottagare(self.mottagare, tillat_90_nummer=self.tillat_90_nummer),
             belopp=_kronor(self.belopp) or None,
             meddelande=_meddelande(self.meddelande) or None,
-            redigerbar_mottagare=self.redigerbar_mottagare,
-            redigerbart_belopp=self.redigerbart_belopp,
-            redigerbart_meddelande=self.redigerbart_meddelande,
         )
 
     def mask(self) -> int:
@@ -77,11 +76,20 @@ class Swishbetalning:
         )
 
 
-def _rensa_mottagare(varde: str) -> str:
+def rensa_mottagare(varde: str, *, tillat_90_nummer: bool = False) -> str:
     siffror = "".join(t for t in (varde or "") if t.isdigit())
-    if len(siffror) != 10:
-        raise Swishfel("Swish-numret ska vara tio siffror.")
-    return siffror
+    if len(siffror) == 10:
+        return siffror
+    if tillat_90_nummer:
+        if (
+            len(siffror) == 7
+            and siffror.isascii()
+            and siffror.startswith("90")
+            and all(t.isdigit() or t.isspace() or t == "-" for t in varde)
+        ):
+            return siffror
+        raise Swishfel("Ange tio siffror eller ett sjusiffrigt nummer som börjar på 90.")
+    raise Swishfel("Swish-numret ska vara tio siffror.")
 
 
 def _kronor(belopp: str | None) -> str:
@@ -118,8 +126,8 @@ def formatera_mottagare(varde: str | None) -> str:
     blir 070 123 45 67. Ett format och inte två - den som ska knappa in tio
     siffror behöver dem uppdelade, inte veta vilken sorts nummer det är.
 
-    Bara för VISNING. Det som sparas och kodas är tio siffror utan
-    mellanslag, se _rensa_mottagare().
+    Bara för visning i samlingar. De sparar mottagare med tio siffror
+    utan mellanslag, se rensa_mottagare().
 
     Något annat än tio siffror lämnas orört i stället för att grupperas fel.
     Allt som skrivs via gränssnittet är normaliserat, men en rad som ändrats
@@ -136,7 +144,7 @@ def _meddelande(text: str | None) -> str:
     return (text or "").strip()[:MAX_MEDDELANDE]
 
 
-def _kontrollera(betalning: Swishbetalning) -> None:
+def _kontrollera(betalning: Swishbetalning, *, tillat_90_nummer: bool = False) -> str:
     """Det som gör en kod obetalbar, fångat före den ritas.
 
     En tryckt kod går inte att rätta i efterhand, så felen ska mötas i
@@ -146,9 +154,10 @@ def _kontrollera(betalning: Swishbetalning) -> None:
     inte beloppet - ett elvasiffrigt nummer och en tom summa gav förut ett
     felmeddelande om beloppet, och den som läste det letade på fel rad.
     """
-    _rensa_mottagare(betalning.mottagare)
+    mottagare = rensa_mottagare(betalning.mottagare, tillat_90_nummer=tillat_90_nummer)
     if not betalning.belopp and not betalning.redigerbart_belopp:
         raise Swishfel("En kod utan förifyllt belopp måste låta betalaren fylla i det själv.")
+    return mottagare
 
 
 def qr_strang(betalning: Swishbetalning) -> str:
@@ -157,12 +166,11 @@ def qr_strang(betalning: Swishbetalning) -> str:
     Formen är C<mottagare>;<belopp>;<meddelande>;<mask>. Tomma fält behålls
     som tom sträng mellan semikolonen, alltså C1231234567;;;6 för en gåva.
     """
-    _kontrollera(betalning)
-    mottagare = _rensa_mottagare(betalning.mottagare)
+    mottagare = _kontrollera(betalning, tillat_90_nummer=betalning.tillat_90_nummer)
     belopp = _kronor(betalning.belopp)
-    # URL-kodat enligt specen. quote lämnar bokstäver och siffror i fred och
-    # kodar mellanslag som %20, inte som plus.
-    meddelande = quote(_meddelande(betalning.meddelande), safe="")
+    # Act Svenska kyrkans publicerade 90-nummer använder plus för mellanslag.
+    koda = quote_plus if len(mottagare) == 7 else quote
+    meddelande = koda(_meddelande(betalning.meddelande), safe="")
     return f"C{mottagare};{belopp};{meddelande};{betalning.mask()}"
 
 
@@ -196,8 +204,9 @@ def url_strang(betalning: Swishbetalning) -> str:
     Felet syns inte i koden: den ritas, den skannas, appen öppnas. Det
     märks först när någon ska betala. Lägg alltså inte till fler namn här.
     """
-    _kontrollera(betalning)
-    parametrar = [("sw", _rensa_mottagare(betalning.mottagare))]
+    mottagare = _kontrollera(betalning, tillat_90_nummer=betalning.tillat_90_nummer)
+    ar_90_nummer = len(mottagare) == 7
+    parametrar = [("sw", mottagare)]
 
     belopp = _kronor(betalning.belopp)
     if belopp:
@@ -208,7 +217,7 @@ def url_strang(betalning: Swishbetalning) -> str:
         parametrar.append(("msg", meddelande))
 
     redigerbara = []
-    if betalning.redigerbart_belopp:
+    if betalning.redigerbart_belopp and (belopp or not ar_90_nummer):
         redigerbara.append("amt")
     if betalning.redigerbart_meddelande:
         redigerbara.append("msg")
@@ -216,7 +225,12 @@ def url_strang(betalning: Swishbetalning) -> str:
         parametrar.append(("edit", ",".join(redigerbara)))
 
     parametrar.append(("src", "qr"))
-    return "https://app.swish.nu/1/p/sw/?" + urlencode(parametrar, safe=",")
+    if ar_90_nummer:
+        # Swish eget QR-API utelämnar amt från edit vid tomt belopp.
+        fraga = urlencode(parametrar, safe=",()", quote_via=quote)
+    else:
+        fraga = urlencode(parametrar, safe=",")
+    return "https://app.swish.nu/1/p/sw/?" + fraga
 
 
 def applank(betalning: Swishbetalning) -> str:
@@ -247,7 +261,7 @@ def applank(betalning: Swishbetalning) -> str:
     sämre eller inte alls, och strängen "0" tvingar givaren att ändra från
     noll med en varning om att en krona är minsta belopp.
     """
-    _kontrollera(betalning)
+    mottagare = _kontrollera(betalning)
     # version är TALET 1, inte strängen "1.0". Uppmätt på telefon
     # 2026-09-08: en länk med strängen öppnar Swish men fyller inte i
     # någonting, och det är den enda skillnaden mellan en länk som
@@ -255,7 +269,7 @@ def applank(betalning: Swishbetalning) -> str:
     # och är rättad.
     data: dict[str, object] = {
         "version": 1,
-        "payee": {"value": _rensa_mottagare(betalning.mottagare)},
+        "payee": {"value": mottagare},
     }
     if betalning.redigerbar_mottagare:
         data["payee"]["editable"] = True  # type: ignore[index]

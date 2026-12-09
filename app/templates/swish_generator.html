@@ -99,7 +99,7 @@
         <input type="text" id="mottagare" name="mottagare" required
                inputmode="numeric" placeholder="123 123 45 67"
                value="{{ form.mottagare or '' }}">
-        <div class="hint">Tio siffror. Numret betalningen går till.</div>
+        <div class="hint">Ange tio siffror eller ett sjusiffrigt nummer som börjar på 90.</div>
       </div>
 
       <div class="form-group">
@@ -178,12 +178,16 @@
           &#11015; PNG</a>
       </p>
 
-      <div class="gen-dela">
+      <p class="hint" id="gen-utan-applank" {% if not betalning or applank %}hidden{% endif %}>
+        Använd QR-koden för 90-nummer. Stödet för 90-nummer i applänkar är okänt.
+      </p>
+      <div class="gen-dela" id="gen-dela" {% if not applank %}hidden{% endif %}>
         <label for="applank">Applänk för mobil</label>
         {# Knappen först: att prova betalningen är det man vill göra, och att
            kopiera länken kommer efteråt. #}
         <p class="gen-prova">
-          <a id="gen-prova" href="{{ applank or '' }}" class="btn btn-primary btn-sm">Testa i Swish</a>
+          <a id="gen-prova" {% if applank %}href="{{ applank }}"{% endif %}
+             class="btn btn-primary btn-sm">Testa i Swish</a>
         </p>
         <div class="hint" style="margin-bottom:10px;">
           Fungerar bara på en telefon eller surfplatta med Swish installerat.
@@ -240,13 +244,14 @@
   var felruta = document.getElementById('gen-fel');
   var bild = document.getElementById('gen-bild');
   var strang = document.getElementById('gen-strang');
+  var svg = document.getElementById('gen-svg');
+  var png = document.getElementById('gen-png');
   var laset = document.getElementById('gen-las');
 
   form.addEventListener('submit', function (e) { e.preventDefault(); rakna(); });
   knapp.hidden = true;
 
-  // Vänta tills skrivandet stannar. 400 ms är långt nog att ett Swish-nummer
-  // skrivs färdigt utan tio halva anrop på vägen, kort nog att kännas direkt.
+  // Vänta 400 ms efter senaste tangenttrycket för att samla snabba ändringar.
   var timer = null;
   var senaste = 0;
 
@@ -284,19 +289,30 @@
     laset.textContent = svar.lastext || '';
 
     fardig.hidden = lage !== 'ok';
-    if (lage !== 'ok') return;
+    if (lage !== 'ok') {
+      bild.removeAttribute('src');
+      strang.textContent = '';
+      svg.removeAttribute('href');
+      png.removeAttribute('href');
+      return;
+    }
 
     bild.src = '/swish-kod.png?' + q;
     bild.alt = 'Swish-QR-kod för betalning till ' + svar.mottagare;
     strang.textContent = svar.kodstrang;
-    document.getElementById('gen-svg').href = '/swish-kod.svg?' + q;
-    document.getElementById('gen-png').href = '/swish-kod.png?' + q;
-    document.getElementById('gen-prova').href = svar.applank;
-    document.getElementById('applank').value = svar.applank;
-    document.querySelector('.kopiera').dataset.text = svar.applank;
+    svg.href = '/swish-kod.svg?' + q;
+    png.href = '/swish-kod.png?' + q;
+    document.getElementById('gen-dela').hidden = !svar.applank;
+    document.getElementById('gen-utan-applank').hidden = !!svar.applank;
+    var prova = document.getElementById('gen-prova');
+    if (svar.applank) prova.href = svar.applank;
+    else prova.removeAttribute('href');
+    document.getElementById('applank').value = svar.applank || '';
+    document.querySelector('.kopiera').dataset.text = svar.applank || '';
   }
 
   async function rakna() {
+    clearTimeout(timer);
     var q = fraga();
     // Adressen är produkten här: den som bokmärker sidan ska få tillbaka
     // sin kod. replaceState och inte pushState - varje tangenttryck ska
@@ -313,12 +329,12 @@
       visa(svar.lage, svar, q);
     } catch (fel) {
       if (mitt !== senaste) return;
-      felruta.hidden = false;
-      felruta.textContent = 'Koden gick inte att räkna fram just nu. Försök igen.';
+      visa('fel', { fel: 'Det gick inte att skapa koden just nu. Försök igen.' });
     }
   }
 
   form.addEventListener('input', function () {
+    senaste++;
     clearTimeout(timer);
     timer = setTimeout(rakna, 400);
   });
