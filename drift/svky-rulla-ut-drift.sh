@@ -39,6 +39,9 @@ svky-begaran-rulla-ut.path
 svky-begaran-rulla-ut.service
 svky-begaran-inloggningslankar.path
 svky-begaran-inloggningslankar.service
+svky-begaran-godkann-mal.path
+svky-begaran-aterkalla-mal.path
+svky-begaran-tjanstemal@.service
 "
 
 # Path-enheterna, som måste vara ENABLE:ade för att plocka upp något efter en
@@ -51,10 +54,17 @@ svky-begaran-promotera.path
 svky-begaran-hamta-driftkod.path
 svky-begaran-rulla-ut.path
 svky-begaran-inloggningslankar.path
+svky-begaran-godkann-mal.path
+svky-begaran-aterkalla-mal.path
 "
 
 install -m 755 drift/svky-driftyta.py /usr/local/bin/svky-driftyta
 logga "Installerade /usr/local/bin/svky-driftyta"
+
+# Registerjobbet behöver kunna öppna en fast markör som svky-ops äger.
+if [ -d /var/lib/svky/begaran ]; then
+    chmod o+x /var/lib/svky/begaran
+fi
 
 for e in $ENHETER; do
     [ -f "drift/systemd/$e" ] || { logga "SAKNAS i repot: $e"; continue; }

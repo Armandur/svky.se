@@ -80,7 +80,10 @@ def _ar_intern(vag: str) -> bool:
 
 
 def las_malregister(fil: Path) -> dict[str, Mal]:
-    data = json.loads(fil.read_text())
+    return tolka_malregister(json.loads(fil.read_text()))
+
+
+def tolka_malregister(data: object) -> dict[str, Mal]:
     if not isinstance(data, dict):
         raise ValueError("Målregistret behöver ett objekt med mål-ID:n.")
     mal = {}

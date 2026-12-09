@@ -5,9 +5,8 @@ Läser BARA lägesfilen som samlaren skriver. Ytan har därmed inga rättigheter
 alls: ingen dockersocket, ingen systemctl, inga hemligheter. Att läsa vad som
 körs kräver dockersocketen, och den som når den kan allt med varje container.
 
-Knapparna (TASK-1689) ger INTE ytan några rättigheter. Ett tryck skriver en
-tom markörfil i begärankatalogen, och en systemd path-enhet ser filen och
-startar jobbet. Ytan kan alltså be, aldrig utföra.
+Ett knapptryck skriver en markörfil i begärankatalogen. En systemd path-enhet
+ser filen och startar jobbet. Markörer för tjänstemål innehåller ett mål-ID.
 
 Vilken operation som avses avgörs av VILKEN FIL som skrevs, inte av något
 ytan skickar. Namnen står i OPERATIONER nedan och kan inte påverkas utifrån -
@@ -19,10 +18,13 @@ tailnetet, precis som för Mailpit.
 
 from __future__ import annotations
 
+import hashlib
 import html
 import json
 import os
+import re
 import sys
+import tempfile
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -63,6 +65,11 @@ OPERATIONER = {
     "rulla-ut": "Rulla ut drift/",
     "inloggningslankar": "Nya inloggningslänkar till staging",
 }
+MALOPERATIONER = {
+    "godkann-mal": "Godkänn tjänstemål",
+    "aterkalla-mal": "Återkalla tjänstemål",
+}
+MAL_ID = re.compile(r"[a-z][a-z0-9-]{0,62}")
 
 # Äldre än så och läget kallas okänt. En frusen fil som säger "allt är bra" är
 # värre än ingen fil alls: den ser ut som ett svar.
@@ -110,9 +117,64 @@ def begar(operation: str) -> str | None:
     return None
 
 
+def _malversion(rad: dict) -> str:
+    return hashlib.sha256(json.dumps(rad, sort_keys=True).encode()).hexdigest()
+
+
+def _malrad(data: dict, mal_id: str) -> dict:
+    return {
+        "upptackt": data.get("upptackta", {}).get(mal_id),
+        "godkant": data.get("godkanda", {}).get(mal_id),
+    }
+
+
+def _begar_mal(operation: str, falt: dict) -> tuple[str | None, int]:
+    mal_id, *ovriga = falt.get("mal_id", [""])
+    if ovriga or not MAL_ID.fullmatch(mal_id):
+        return "Begäran behöver ett giltigt mål-ID.", 400
+    try:
+        med_lage = LAGESFIL.stat()
+        lage, lagefel = las_lage()
+    except OSError:
+        return "Lägesfilen saknas. Prova när samlaren har uppdaterat läget.", 409
+    if lagefel:
+        return lagefel, 409
+    data = lage.get("tjanstemal") or {}
+    rad = _malrad(data, mal_id)
+    if not any(rad.values()):
+        return "Målet finns inte i lägesfilen.", 404
+    if fel := data.get("registerfel"):
+        return fel, 409
+    if operation == "godkann-mal":
+        if rad["godkant"]:
+            return "Målet är redan godkänt. Återkalla det först.", 409
+        if not rad["upptackt"]:
+            return "Målet finns inte bland upptäckta mål i lägesfilen.", 404
+        if fel := rad["upptackt"].get("fel"):
+            return fel, 400
+    elif not rad["godkant"]:
+        return "Målet finns inte bland godkända mål i lägesfilen.", 404
+    if falt.get("version") != [_malversion(rad)]:
+        return "Läget har ändrats. Granska målet och försök igen.", 409
+    try:
+        with tempfile.NamedTemporaryFile(dir=BEGARAN, prefix=".mal-") as fil:
+            fil.write(mal_id.encode("ascii"))
+            fil.flush()
+            os.fchmod(fil.fileno(), 0o644)
+            efter = LAGESFIL.stat()
+            if (efter.st_ino, efter.st_mtime_ns) != (med_lage.st_ino, med_lage.st_mtime_ns):
+                return "Lägesfilen har ändrats. Granska målet och försök igen.", 409
+            os.link(fil.name, BEGARAN / operation)
+    except FileExistsError:
+        return "En begäran om samma åtgärd väntar eller körs redan.", 409
+    except OSError:
+        return "Kunde inte lägga begäran om tjänstemålet.", 409
+    return None, 303
+
+
 def _markorer(katalog: Path) -> set[str]:
     try:
-        return {f.name for f in katalog.iterdir()} & set(OPERATIONER)
+        return {f.name for f in katalog.iterdir()} & (OPERATIONER.keys() | MALOPERATIONER.keys())
     except OSError:
         return set()
 
@@ -334,6 +396,76 @@ def _kort(rubrik: str, miljo: dict) -> str:
 </section>"""
 
 
+def _maluppgifter(mal: dict) -> str:
+    vagar = "".join(
+        f"<li><code>{esc(vag)} → {esc(omskrivning)}</code>"
+        f"{' (CORS)' if vag in mal['cors'] else ''}</li>"
+        for vag, omskrivning in sorted(mal["publika_vagar"].items())
+    )
+    return (
+        f"<p>{esc(mal['namn'])} · <code>{esc(mal['vard'])}:{mal['port']}</code></p>"
+        f"<details><summary>Vägar och hälsa</summary><ul>{vagar}</ul>"
+        f"<p>Hälsoväg <code>{esc(mal['halsovag'])}</code></p></details>"
+    )
+
+
+def _tjanstemal(data: dict, inaktiva: set, lagefel: str | None) -> str:
+    rader = []
+    idn = data.get("upptackta", {}).keys() | data.get("godkanda", {}).keys()
+    for mal_id in sorted(idn):
+        rad = _malrad(data, mal_id)
+        upptackt, godkant = rad["upptackt"], rad["godkant"]
+        operation = "aterkalla-mal" if godkant else "godkann-mal"
+        mal = upptackt.get("mal") if upptackt else None
+        if godkant and mal and godkant != mal:
+            status = "Etiketterna har ändrats. Återkalla innan du godkänner de nya uppgifterna."
+        elif godkant and not upptackt and not data.get("upptacktsfel"):
+            status = "Containern finns inte på tjänstenätet. Godkännandet står kvar."
+        elif godkant:
+            status = "Godkänt"
+        else:
+            status = "Upptäckt"
+        fel = upptackt.get("fel") if upptackt else None
+        varning = f'<p class="varning">{esc(fel)}</p>' if fel else ""
+        uppgifter = _maluppgifter(godkant or mal) if godkant or mal else ""
+        if godkant and mal and godkant != mal:
+            uppgifter += f"<h4>Upptäckta uppgifter</h4>{_maluppgifter(mal)}"
+        knapp = ""
+        if godkant or mal:
+            namn = "Återkalla" if godkant else "Godkänn"
+            disabled = " disabled" if (
+                lagefel or data.get("registerfel") or operation in inaktiva
+            ) else ""
+            knapp = f"""<form method="post" action="/begar/{operation}">
+              <input type="hidden" name="mal_id" value="{esc(mal_id)}">
+              <input type="hidden" name="version" value="{_malversion(rad)}">
+              <button{disabled} aria-label="{namn} {esc(mal_id)}">{namn}</button>
+            </form>"""
+        rader.append(
+            f'<li><h3>{esc(mal_id) or "Mål utan ID"}</h3><p>{esc(status)}</p>'
+            f"{varning}{uppgifter}{knapp}</li>"
+        )
+    felrader = "".join(
+        f'<p class="varning">{esc(data[nyckel])}</p>'
+        for nyckel in ("upptacktsfel", "registerfel") if data.get(nyckel)
+    )
+    resultat = data.get("resultat") or {}
+    kvitto = ""
+    if resultat:
+        klass = "varning" if resultat.get("fel") else "ok-rad"
+        kvitto = (
+            f'<p class="{klass}" id="malresultat">Senaste begäran. {esc(resultat["besked"])} '
+            f'{_tid(resultat.get("tid")) if resultat.get("tid") else ""}</p>'
+        )
+    if rader:
+        lista = '<ul class="mallista">' + "".join(rader) + "</ul>"
+    elif felrader:
+        lista = ""
+    else:
+        lista = "<p>Samlaren har ännu inga tjänstemål att visa.</p>"
+    return f'<section class="kort" id="tjanstemal"><h2>Tjänstemål i staging</h2>{kvitto}{felrader}{lista}</section>'
+
+
 def fragment(besked: str = "", beskedklass: str = "") -> str:
     lage, fel = las_lage()
     prod, stag = lage.get("produktion") or {}, lage.get("staging") or {}
@@ -360,7 +492,7 @@ def fragment(besked: str = "", beskedklass: str = "") -> str:
 
     kvar = vantande()
     if kvar:
-        namn = ", ".join(sorted(OPERATIONER[o] for o in kvar))
+        namn = ", ".join(sorted((OPERATIONER | MALOPERATIONER)[o] for o in kvar))
         beskedrad += (f'<p class="info-rad">Väntar på att köras: {esc(namn)}. '
                       'Sidan uppdateras av sig själv.</p>')
 
@@ -369,7 +501,7 @@ def fragment(besked: str = "", beskedklass: str = "") -> str:
     # den senare kan vara i flera minuter vid en promotering.
     igang = korande()
     if igang:
-        namn = ", ".join(sorted(OPERATIONER[o] for o in igang))
+        namn = ", ".join(sorted((OPERATIONER | MALOPERATIONER)[o] for o in igang))
         beskedrad += (f'<p class="info-rad">Pågår just nu: {esc(namn)}. '
                       'Sidan uppdateras av sig själv.</p>')
 
@@ -557,12 +689,18 @@ def fragment(besked: str = "", beskedklass: str = "") -> str:
     lagg(6, diff if "info-rad" not in diff else "")
     lagg(6, nytt if "info-rad" not in nytt else "")
     radblock = "\n".join(h for _, h in sorted(rader, key=lambda r: r[0]))
+    maldata = lage.get("tjanstemal") or {}
+    malresultat = maldata.get("resultat") or {}
+    inaktiva = kvar | {
+        op for op in MALOPERATIONER if f"svky-begaran-{op}.path" in (trasiga or "")
+    }
 
     return f"""<div class="sidgrid">
 {radblock}
 {_kort("Staging", stag)}
 {_kort("Produktion", prod)}
 {_driftkort(drift)}
+{_tjanstemal(maldata, inaktiva, fel)}
 {knappar}
 <div class="sidopanel">
 <section class="kort automatik">
@@ -592,6 +730,7 @@ def fragment(besked: str = "", beskedklass: str = "") -> str:
       data-staging="{esc((stag.get("image") or "").split("@")[-1] if isinstance(stag.get("image"), str) else "")}"
       data-prod="{esc((prod.get("image") or "").split("@")[-1] if isinstance(prod.get("image"), str) else "")}"
       data-efter="{esc(drift.get("efter") or "")}"
+      data-malresultat="{esc(json.dumps(malresultat))}"
       data-outrullade="{esc(drift.get("outrullade") or "")}"></span>"""
 
 
@@ -633,6 +772,14 @@ SKAL = r"""<!doctype html>
          box-shadow: 0 1px 3px rgba(0,0,0,.08); }
  .kort h2 { font-size: 1rem; margin: 0 0 .6rem; display: flex; gap: .6rem;
             align-items: center; }
+ #tjanstemal { grid-column: 1 / -1; overflow-wrap: anywhere; }
+ .mallista { list-style: none; padding: 0; margin: 0; display: grid; gap: .75rem; }
+ .mallista > li { border-top: 1px solid #e4e4e8; padding-top: .75rem; }
+ .mallista h3, .mallista h4, .mallista p { margin: 0 0 .35rem; }
+ .mallista h3, .mallista h4 { font-size: .95rem; }
+ .mallista details { margin-bottom: .5rem; }
+ .mallista summary { cursor: pointer; }
+ .mallista button { min-height: 44px; }
  .automatik { padding: .7rem 1rem; box-shadow: none; }
  .automatik h2 { font-size: .9rem; margin-bottom: .3rem; }
  .automatik p { font-size: .82rem; margin: .2rem 0; }
@@ -743,7 +890,8 @@ function sattStatus(text, klass) {
 // bokföringen ser ett lyckat klick likadant ut som ett som inte gick fram,
 // och en knapp som inte svarar trycker man igen.
 function knappFor(operation) {
-  const form = document.querySelector('form[action="/begar/' + operation + '"]');
+  const forms = document.querySelectorAll('form[action="/begar/' + operation + '"]');
+  const form = [...forms].find(f => (f.elements.mal_id?.value || '') === (jobb?.malId || ''));
   return form ? form.querySelector('button') : null;
 }
 
@@ -804,7 +952,12 @@ function foljUppJobb() {
   // commitar - ett besked som säger fel sak med självförtroende är sämre än
   // inget besked.
   const f = jobb.fore;
-  if (jobb.operation === 'uppdatera') {
+  if (jobb.malId) {
+    const r = JSON.parse(t.malresultat || '{}');
+    if (t.malresultat === f.malresultat || r.operation !== jobb.operation ||
+        (r.id && r.id !== jobb.malId)) return;
+    sattStatus(r.besked, r.fel ? 'tappad' : 'klart');
+  } else if (jobb.operation === 'uppdatera') {
     sattStatus(t.staging && t.staging !== f.staging
       ? 'Klart. Staging bytte till ' + t.staging.slice(0, 19) + '…'
       : 'Klart. Ingen ny version - staging kör redan senaste bygget.', 'klart');
@@ -876,8 +1029,8 @@ document.addEventListener('submit', async (e) => {
   // Ett jobb som tar tio sekunder ska inte se avslutat ut efter tio
   // millisekunder - då trycker man igen.
   const t0 = tillstand();
-  jobb = {fore: {staging: t0.staging, prod: t0.prod,
-                 efter: t0.efter, outrullade: t0.outrullade},
+  const data = new URLSearchParams(new FormData(form));
+  jobb = {fore: t0, malId: data.get('mal_id'),
           operation: form.action.split('/begar/')[1],
           start: Date.now()};
   applicera();
@@ -891,7 +1044,7 @@ document.addEventListener('submit', async (e) => {
     const svar = await fetch(form.action, {
       method: 'POST',
       headers: {'X-Fragment': '1'},
-      body: new URLSearchParams(new FormData(form)),
+      body: data,
     });
     if (!svar.ok) {
       // Servern skickar tillbaka fragmentet MED sin egen förklaring.
@@ -1102,30 +1255,44 @@ class Handler(BaseHTTPRequestHandler):
             return
         operation = vag[len("/begar/"):]
 
-        langd = int(self.headers.get("Content-Length") or 0)
-        # Ta emot en liten kropp, inte vad som helst. Formuläret bär ett fält.
-        kropp = self.rfile.read(min(langd, 4096)).decode("utf-8", "replace")
+        try:
+            langd = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            langd = -1
+        if not 0 <= langd <= 4096:
+            self._sida("Begäran har fel storlek.", "varning", 400)
+            return
+        kropp = self.rfile.read(langd).decode("utf-8", "replace")
         falt = parse_qs(kropp)
 
-        if operation not in OPERATIONER:
+        if operation in MALOPERATIONER:
+            origin = self.headers.get("Origin")
+            host = self.headers.get("Host")
+            if self.headers.get("Sec-Fetch-Site") == "cross-site" or (
+                origin and origin not in (f"https://{host}", f"http://{host}")
+            ):
+                self._sida("Öppna driftytan för att begära åtgärden.", "varning", 403)
+                return
+            fel, kod = _begar_mal(operation, falt)
+            if fel:
+                self._sida(fel, "varning", kod)
+                return
+        elif operation not in OPERATIONER:
             self._sida("Okänd åtgärd.", "varning", 404)
             return
-
-        # Promoteringen byter version i drift och kräver en uttrycklig
-        # bekräftelse i samma post. Ett ensamt klick ska inte räcka.
-        if operation == "promotera" and falt.get("bekrafta") != ["ja"]:
+        elif operation == "promotera" and falt.get("bekrafta") != ["ja"]:
             self._sida("Kryssa i rutan för att befordra till produktionen.",
                        "varning", 400)
             return
-
-        fel = begar(operation)
-        if fel:
-            self._sida(fel, "varning", 409)
-            return
+        else:
+            fel = begar(operation)
+            if fel:
+                self._sida(fel, "varning", 409)
+                return
 
         # 303 så en omladdning inte skickar begäran igen.
         self.send_response(303)
-        self.send_header("Location", "/")
+        self.send_header("Location", "/#tjanstemal" if operation in MALOPERATIONER else "/")
         self.send_header("Content-Length", "0")
         self.end_headers()
 
