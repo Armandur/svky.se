@@ -1,0 +1,20 @@
+name: bibelord-rss
+services:
+  rss:
+    build: .
+    environment:
+      SVK_WEBAPI_KEY: ${SVK_WEBAPI_KEY:?Miljövariabeln SVK_WEBAPI_KEY saknas}
+    ports:
+      - "${BIBELORD_BIND_IP:?Ange BIBELORD_BIND_IP}:${BIBELORD_PORT:?Ange BIBELORD_PORT}:8080"
+    volumes:
+      - verses:/data
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: local
+volumes:
+  verses:
