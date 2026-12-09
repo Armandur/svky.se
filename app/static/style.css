@@ -97,7 +97,7 @@ main.wide { max-width: 1200px; }
   color: rgba(255,255,255,.9);
   padding: 6px 24px;
   font-size: .8rem;
-  display: flex;
+  display: flex; flex-wrap: wrap;
   gap: 16px;
   align-items: center;
 }
@@ -432,7 +432,6 @@ tbody td             { padding: 9px 12px; vertical-align: middle; }
    till navigeringen och får stå kvar där den ryms. */
 @media (max-width: 700px) {
   .admin-bar {
-    flex-wrap: wrap;
     gap: 4px 12px;
     padding: 6px 14px;
   }

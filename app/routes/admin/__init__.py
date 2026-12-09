@@ -30,6 +30,7 @@ from . import (
     settings,
     stats,
     takeovers,
+    tjanster,
     transfers,
     users,
 )
@@ -49,3 +50,4 @@ router.include_router(domain_requests.router)
 router.include_router(gravplatser.router)
 router.include_router(klick.router)
 router.include_router(flytt.router)
+router.include_router(tjanster.router)

@@ -1,0 +1,41 @@
+{% extends "admin/_tjansterlayout.html" %}
+{% block title %}Förhandsvisning | Tjänster | svky.se{% endblock %}
+
+{% block content %}
+<section class="card">
+  <p><a href="/admin/tjanster/{{ post.id }}">Tillbaka till /{{ post.prefix }}</a></p>
+  <h1>Förhandsvisning</h1>
+  {% if konflikt and (not hinder or konflikt|string != hinder|string) %}
+  <p class="alert alert-error" role="alert">{{ konflikt }}</p>
+  {% endif %}
+  {% if hinder %}<p class="alert alert-error" role="alert">{{ hinder }}</p>{% endif %}
+  <dl>
+    <dt>Åtgärd</dt>
+    <dd>{{ rubrik }}{% if revision is not none %} revision {{ revision }}{% endif %}</dd>
+    <dt>Prefix</dt>
+    <dd>/{{ post.prefix }}</dd>
+    {% if atgard == 'aterstall' and aktiv is not none %}
+    <dt>Läge efter återställning</dt>
+    <dd>{{ 'Aktiv' if aktiv else 'Inaktiv' }}</dd>
+    {% endif %}
+    {% if target_id %}
+    <dt>Mål</dt>
+    <dd>{% if mal %}{{ mal.namn }} ({{ target_id }}){% else %}{{ target_id }}{% endif %}</dd>
+    <dt>Hälsa</dt>
+    <dd>{{ ('Svarar' if mal.frisk else 'Svarar inte som väntat') if mal else 'Okänd' }}</dd>
+    {% endif %}
+    {% if signatur and atgard != 'inaktivera' %}
+    <dt>Prefixkontroll</dt>
+    <dd>Tjänsten har reserverat prefixet. Inga krockar.</dd>
+    {% endif %}
+  </dl>
+  {% include "admin/_tjanstestatus.html" %}
+  {% if signatur %}
+  <form method="post" action="{{ request.url.path }}{% if revision is not none %}?revision={{ revision }}{% endif %}">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <input type="hidden" name="granskning" value="{{ signatur }}">
+    <button class="btn {{ 'btn-danger' if atgard == 'inaktivera' else 'btn-primary' }}" type="submit">{{ rubrik }}</button>
+  </form>
+  {% endif %}
+</section>
+{% endblock %}

@@ -9,6 +9,7 @@ from app.namnkatalog import (
     oppna_for_inventering,
     synka_appnamn,
 )
+from app.tjanster import installera_tjanster
 from app.tjansterevision import installera_tjansterevision
 
 DATABASE_PATH = os.environ.get("DATABASE_PATH", "data/links.db")
@@ -687,6 +688,7 @@ MIGRATIONS: list[tuple[int, object]] = [
     (15, _mig_015_gravplatser),
     (17, installera_namnkatalog),
     (18, installera_tjansterevision),
+    (19, installera_tjanster),
 ]
 
 

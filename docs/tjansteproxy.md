@@ -81,7 +81,14 @@ Appen läser `/app/tjanstestatus/status.json`.
 | `mal` | Godkända mål-ID:n med `namn`, `frisk` och `http_status`. Vid anslutningsfel är HTTP-status `null`. |
 | `kontrollerad` | Tidpunkt för avstämningen i UTC. |
 
-Kontrollera tidpunkten innan admin visar hälsan som aktuell.
+Admin visar tillämpad revision och hälsa när statusen är högst 60 sekunder gammal.
+Om aktuell status saknas kan admin fortfarande begära inaktivering.
+Admin väljer ett godkänt mål i listan. Publiceraren kontrollerar driftregistret igen innan Caddy laddar revisionen.
+
+Öppna **Admin → Tjänster** för att spara ett utkast och förhandsvisa aktiveringen.
+Förhandsvisningen gäller i 15 minuter. Granska igen om utkastet eller den begärda revisionen har ändrats.
+**Återställ revision** begär en ny revision för den valda tjänsten. Övriga tjänster behåller sina vägar.
+Auditloggen visar vem som begärde ändringen, när den begärdes och om appen tog emot den.
 
 Vid start laddar Caddy grundkonfigurationen. Publiceraren läser journalen och tar bort återkallade mål ur reservkonfigurationen.
 Den jämför därefter reservkonfigurationen med vad Caddy kör. Sedan läser den hela önskade revisionen i en SQLite-transaktion.
