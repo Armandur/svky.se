@@ -471,6 +471,7 @@ def fragment(besked: str = "", beskedklass: str = "") -> str:
     prod, stag = lage.get("produktion") or {}, lage.get("staging") or {}
     senaste = lage.get("senaste_bygge")
     upp = lage.get("uppdaterare") or {}
+    versionsglapp = str(upp.get("exitkod")) == "42"
     ci = lage.get("ci")
 
     # Raderna sorteras efter ALLVAR, inte efter i vilken ordning de råkar
@@ -581,7 +582,7 @@ def fragment(besked: str = "", beskedklass: str = "") -> str:
     if senaste and stag.get("image"):
         nytt = ('<p class="info-rad">Ett nyare bygge finns än det staging kör: '
                 f'<code>{esc(senaste_kort)}</code>. '
-                'Staginguppdateraren hämtar det inom fem minuter.</p>'
+                + ('</p>' if versionsglapp else 'Staginguppdateraren hämtar det inom fem minuter.</p>')
                 if senaste != stag["image"] else
                 '<p class="ok-rad">Staging kör senaste bygget, '
                 f'<code>{esc(senaste_kort)}</code>.</p>')
@@ -669,6 +670,7 @@ def fragment(besked: str = "", beskedklass: str = "") -> str:
 
     ures = upp.get("resultat")
     ukl = "ok" if ures == "success" else "fel"
+    stagingbesked = "Staging väntar på matchande driftkod. Kontrollera utcheckningen under Driftkod."
     # "kör just nu" är ett svar, inte en lucka. Utan det här sa sidan okänt
     # varje gång samlaren råkade prova mitt i en körning.
     if upp.get("aktiv") in ("active", "activating"):
@@ -707,6 +709,7 @@ def fragment(besked: str = "", beskedklass: str = "") -> str:
   <h2>Automatik</h2>
   <p>Staginguppdateraren: <span class="pill {ukl}">{_sv(ures)}</span>
      {nar}, timern: {_sv(upp.get('timer'))}</p>
+  {f'<p class="varning">{stagingbesked}</p>' if versionsglapp else ''}
   <p>Uppetidssonden: {_sv(lage.get('uppetidssond'))}</p>
   {ci_rad}
 </section>
@@ -727,6 +730,7 @@ def fragment(besked: str = "", beskedklass: str = "") -> str:
       data-steg="{esc(stegtext)}"
       data-stoppade="{' '.join(stoppade)}"
       data-aktiv="{esc(upp.get('aktiv') or '')}"
+      data-stagingbesked="{esc(stagingbesked) if versionsglapp else ''}"
       data-staging="{esc((stag.get("image") or "").split("@")[-1] if isinstance(stag.get("image"), str) else "")}"
       data-prod="{esc((prod.get("image") or "").split("@")[-1] if isinstance(prod.get("image"), str) else "")}"
       data-efter="{esc(drift.get("efter") or "")}"
@@ -958,7 +962,9 @@ function foljUppJobb() {
         (r.id && r.id !== jobb.malId)) return;
     sattStatus(r.besked, r.fel ? 'tappad' : 'klart');
   } else if (jobb.operation === 'uppdatera') {
-    sattStatus(t.staging && t.staging !== f.staging
+    if (t.stagingbesked) {
+      sattStatus(t.stagingbesked, 'tappad');
+    } else sattStatus(t.staging && t.staging !== f.staging
       ? 'Klart. Staging bytte till ' + t.staging.slice(0, 19) + '…'
       : 'Klart. Ingen ny version - staging kör redan senaste bygget.', 'klart');
   } else if (jobb.operation === 'promotera') {

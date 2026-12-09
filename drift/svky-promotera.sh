@@ -10,6 +10,8 @@ set -euo pipefail
 
 ARBETSKATALOG=${SVKY_ARBETSKATALOG:-/home/rasmus/svk-short}
 ENVFIL=${SVKY_PROD_ENV:-.env}
+PROJEKT=${SVKY_PROD_PROJEKT:-svk-short}
+COMPOSE=${SVKY_PROD_COMPOSE:-docker-compose.yml}
 STAGING_PROJEKT=${SVKY_STAGING_PROJEKT:-svky-staging}
 STAGING_COMPOSE=${SVKY_STAGING_COMPOSE:-docker-compose.staging.yml}
 STAGING_ENV=${SVKY_STAGING_ENV:-.env.staging}
@@ -17,7 +19,12 @@ HALSA=${SVKY_PROD_HALSA:-https://svky.se/healthz}
 BACKUPKATALOG=${SVKY_BACKUPKATALOG:-backups}
 VANTA=${SVKY_PROD_VANTA:-60}
 
+SKRIPT=$(realpath "${BASH_SOURCE[0]}")
 cd "$ARBETSKATALOG"
+ARBETSKATALOG=$PWD
+source drift/svky-driftskontroll.sh
+# Compose ska läsa digesten ur vald env-fil.
+unset SVKY_IMAGE
 logga() { echo "[$(date -Is)] $*"; }
 
 # --- Förlopp, så driftytan kan visa VAD som händer ----------------------
@@ -30,8 +37,8 @@ logga() { echo "[$(date -Is)] $*"; }
 # "steg X av N" för en lyckad publicering.
 STEGKATALOG=${SVKY_STEGKATALOG:-/var/lib/svky/steg}
 STEGFIL="$STEGKATALOG/promotera.json"
-STEG_ALLA=(kandidat signatur "reserverade koder" backup "föregående version"
-           driftsatt hälsa klar)
+STEG_ALLA=(kandidat signatur driftkod backup namninventering "föregående version"
+           driftsatt hälsa tjänsteberedskap klar)
 STEG_KLARA=()
 
 js() { python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$1" 2>/dev/null || echo null; }
@@ -78,7 +85,7 @@ steg() {
 }
 
 avbryt() {
-    _skriv_steg fel "$*"
+    if [ "$SKARP" = 1 ]; then _skriv_steg fel "$*"; fi
     logga "AVBRUTET: $*"
     exit 1
 }
@@ -101,208 +108,247 @@ notis() {
         -d "$1" "$NTFY_URL/$topic" > /dev/null || true
 }
 
-# --- 1. Vad kör staging FAKTISKT? ---------------------------------------
-# Läs containern, inte env-filen. Filen säger vad någon skrev dit, containern
-# vad som verkligen startades - och en kandidat från i förrgår säger
-# ingenting om det som körs nu.
-STAGING_ID=$(docker compose -p "$STAGING_PROJEKT" -f "$STAGING_COMPOSE" \
-    --env-file "$STAGING_ENV" ps -q svky 2>/dev/null || true)
-[ -n "$STAGING_ID" ] || avbryt "staging kör inte. Det finns inget att befordra."
+SKARP=0
+case "${1:-}" in
+    --ja) SKARP=1 ;;
+    "") ;;
+    *) avbryt "Använd --ja för att genomföra, eller kör utan argument för torrkörning." ;;
+esac
+steg_om_skarp() { if [ "$SKARP" = 1 ]; then steg "$1"; fi; }
 
-KANDIDAT=$(docker inspect --format '{{.Config.Image}}' "$STAGING_ID")
-[[ "$KANDIDAT" =~ @sha256:[0-9a-f]{64}$ ]] \
-    || avbryt "staging kör inte på en digest utan på '$KANDIDAT'."
+# Samma kataloglås som staging använder. Låset kräver ingen fil på disk.
+exec 8< .
+flock -n -x 8 || avbryt "En staginguppdatering eller promotering pågår redan."
 
-COMMIT=$(docker inspect --format \
-    '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$STAGING_ID")
+TMP=$(mktemp -d)
+MILJOTMP=
+BYTER_ENV=0
+FEL="Promoteringen avbröts under bytet."
 
-NUVARANDE=$(grep -m1 '^SVKY_IMAGE=' "$ENVFIL" | cut -d= -f2- || true)
+schema() {
+    sqlite3 -readonly "$1" "SELECT version FROM schema_version ORDER BY version;"
+}
 
-echo "  Staging kör:   $KANDIDAT"
-echo "  Commit:        ${COMMIT:-okänd}"
-echo "  Produktionen:  ${NUVARANDE:-inget satt}"
+app_lage() {
+    local miljodigest korande
+    miljodigest=$(grep -m1 '^SVKY_IMAGE=' "$ENVFIL" | cut -d= -f2-) || miljodigest="okänd"
+    korande=$(observerad_version "$PROJEKT" 2>/dev/null) || korande="kunde inte läsa appcontainern"
+    echo "$ENVFIL anger $miljodigest. Docker visar $korande. Backup finns i $DUMP och föregående env i $ENVFIL.forra."
+}
 
-[ "$KANDIDAT" != "$NUVARANDE" ] || { logga "Produktionen kör redan den versionen."; exit 0; }
-steg kandidat
+backa() {
+    local efter korande_id
+    BACKFEL="Kunde inte bekräfta att föregående app startade."
+    logga "FEL: $FEL"
+    efter=$(schema data/links.db 2>/dev/null) || efter="okänt"
+    if [ "$efter" = "$SCHEMA_FORE" ]; then
+        # Stoppa bara en ny container. Den kan annars hinna migrera mellan
+        # schemakontrollen och återgången. Läs schemat igen efter stoppet.
+        if ! korande_id=$(docker compose "${PROD_ARGS[@]}" ps --all -q svky) ||
+            { [ -n "$korande_id" ] && [ "$korande_id" != "$PROD_ID" ] &&
+                ! docker stop "$korande_id" >/dev/null; }; then
+            BACKFEL="Kunde inte stoppa den nya appen för säker backning."
+            return 1
+        fi
+        efter=$(schema data/links.db 2>/dev/null) || efter="okänt"
+    fi
+    if [ "$efter" != "$SCHEMA_FORE" ]; then
+        printf -v BACKFEL 'RULLAR INTE TILLBAKA. Schemat före var [%s]. Schemat nu är [%s].' \
+            "${SCHEMA_FORE//$'\n'/, }" "${efter//$'\n'/, }"
+        return 1
+    fi
 
-# --- 2. Verifiera signaturen IGEN ---------------------------------------
-# Kontrollen gjordes när staging bytte, men det var då. Utan den här vore en
-# rad i en fil ensam nog att avgöra vad som körs i produktion.
+    logga "Schemat är oförändrat. Rullar tillbaka till $NUVARANDE."
+    if ! cp --preserve=mode,ownership "$ENVFIL.forra" "$MILJOTMP" ||
+        ! mv -f "$MILJOTMP" "$ENVFIL" ||
+        ! docker compose "${PROD_ARGS[@]}" up -d --no-deps --no-build --pull never svky; then
+        BACKFEL="Kunde inte återställa föregående app."
+        return 1
+    fi
+    korande_id=$(docker compose "${PROD_ARGS[@]}" ps -q svky) || return 1
+    [ -n "$korande_id" ] &&
+        [ "$(docker inspect --format '{{.State.Running}} {{.Image}}' "$korande_id")" = "true $PROD_IMAGE_ID" ]
+}
+
+avsluta() {
+    local kod=$?
+    trap - EXIT
+    trap '' INT TERM
+    if [ "$BYTER_ENV" = 1 ]; then
+        if backa; then
+            logga "Tillbaka på $NUVARANDE."
+            _skriv_steg fel "$FEL Appen kör föregående image."
+        else
+            local lage
+            lage=$(app_lage)
+            logga "$BACKFEL"
+            logga "$lage"
+            _skriv_steg fel "$FEL $BACKFEL $lage Manuell åtgärd krävs."
+            notis "Promoteringen misslyckades. Manuell åtgärd krävs." alert
+        fi
+        kod=1
+    fi
+    if [ -n "$MILJOTMP" ]; then rm -f "$MILJOTMP"; fi
+    rm -rf "$TMP"
+    exit "$kod"
+}
+trap avsluta EXIT
+trap 'FEL="Promoteringen avbröts av en signal."; logga "$FEL"; exit 1' INT TERM
+
+STAGING_ARGS=(--project-directory "$ARBETSKATALOG" -p "$STAGING_PROJEKT" -f "$STAGING_COMPOSE" --env-file "$STAGING_ENV")
+STAGING_ID=$(docker compose "${STAGING_ARGS[@]}" ps -q svky) ||
+    avbryt "kunde inte läsa stagings appcontainer."
+[ -n "$STAGING_ID" ] || avbryt "staging kör ingen app att promotera."
+KANDIDAT=$(docker inspect --format '{{.Config.Image}}' "$STAGING_ID") ||
+    avbryt "kunde inte läsa stagings digest."
+[[ "$KANDIDAT" =~ @sha256:[0-9a-f]{64}$ ]] ||
+    avbryt "staging måste köra en digest för att kunna promotera."
+logga "Staging kör $KANDIDAT."
+steg_om_skarp kandidat
+
 if ! VERIFIERING=$(drift/svky-verifiera.sh "$KANDIDAT" 2>&1); then
     printf '%s\n' "$VERIFIERING" >&2
     avbryt "kunde inte verifiera kandidatens signatur."
 fi
-echo "  Signatur:      verifierad"
-steg signatur
+logga "Signaturen håller."
+steg_om_skarp signatur
 
-# --- 2b. Krockar kandidatens reserverade koder med befintliga länkar? ---
-# Listan över reserverade koder växer när nya sidor tillkommer, och en kod
-# som reserveras i efterhand tar en adress någon redan kan ha tryckt på ett
-# anslag. Efter bytet skuggar sidan länken och den slutar gå att klicka på -
-# tyst, för ingenting i appen märker det.
-#
-# Listan hämtas ur KANDIDATENS image, för det är den nya versionen som avgör
-# vilka koder som blir upptagna. Men FRÅGAN ställs på värden, med samma
-# sqlite3 som backupen redan använder.
-#
-# Databasen monteras alltså INTE in i containern. Det var första ansatsen och
-# den föll: SQLite behöver skapa en -shm-fil bredvid en WAL-databas, även för
-# att bara läsa, och på en skrivskyddad montering går det inte. Felet syntes
-# som "unable to open database file", vilket lika gärna kunde ha varit
-# saknad läsrätt.
-#
-# Bara stdout fångas. Med 2>&1 hamnade appens UserWarning om SECRET_KEY i
-# svaret, och en LYCKAD kontroll hade rapporterats som en krock.
-#
-# Före --ja-grinden, så en torrkörning visar krocken utan att ändra något.
-if ! KODER=$(docker run --rm --entrypoint python "$KANDIDAT" -c \
-        'import json, sys; sys.path.insert(0, "/app"); from app.config import RESERVED_CODES; print(json.dumps(sorted(RESERVED_CODES)))' \
-        2>/dev/null); then
-    avbryt "kunde inte läsa reserverade koder ur kandidatens image."
+COMMIT=$(image_revision "$KANDIDAT") || avbryt "kunde inte läsa kandidatens OCI-revision."
+IMAGE_ID=$(docker image inspect --format '{{.Id}}' "$KANDIDAT") || avbryt "kunde inte läsa kandidatens image-ID."
+
+kontrollera_driftkod() {
+    local fel fil
+    fel=$(driftrevision "$COMMIT" promotering) || avbryt "$fel"
+    for fil in svky-promotera.sh svky-driftskontroll.sh svky-verifiera.sh; do
+        fel=$(fast_driftfil "$COMMIT" "drift/$fil" "$TMP/$fil") || avbryt "$fel"
+    done
+    cmp -s "$SKRIPT" "$TMP/svky-promotera.sh" || avbryt "det körande promotorskriptet avviker från kandidatens commit."
+    fel=$(fast_driftfil "$COMMIT" "$COMPOSE" "$TMP/prod.yml") || avbryt "$fel"
+    fel=$(fast_driftfil "$COMMIT" "$STAGING_COMPOSE" "$TMP/staging.yml") || avbryt "$fel"
+}
+kontrollera_driftkod
+PROD_ARGS=(--project-directory "$ARBETSKATALOG" -p "$PROJEKT" -f "$TMP/prod.yml" --env-file "$ENVFIL")
+STAGING_ARGS=(--project-directory "$ARBETSKATALOG" -p "$STAGING_PROJEKT" -f "$TMP/staging.yml" --env-file "$STAGING_ENV")
+
+kontrollera_staging() {
+    local fel hash id
+    fel=$(compose_appkontroll "$KANDIDAT" "$ARBETSKATALOG/data-staging" "${STAGING_ARGS[@]}" 2>&1) ||
+        avbryt "staging avviker. $fel"
+    hash=$(compose_apphash "${STAGING_ARGS[@]}") || avbryt "kunde inte läsa stagings effektiva Compose-hash."
+    id=$(docker compose "${STAGING_ARGS[@]}" ps -q svky) || avbryt "kunde inte läsa stagings appcontainer."
+    if [ "$id" != "$STAGING_ID" ] || ! korande_app "$id" "$KANDIDAT" "$IMAGE_ID" "$hash"; then
+        avbryt "stagings körande app avviker från den kontrollerade kandidaten eller effektiv Compose. Starta om och prova staging."
+    fi
+}
+kontrollera_staging
+if ! KONTROLL=$(SVKY_IMAGE="$KANDIDAT" compose_appkontroll "$KANDIDAT" "$ARBETSKATALOG/data" "${PROD_ARGS[@]}" 2>&1); then
+    avbryt "produktionens Compose avviker. $KONTROLL"
 fi
+steg_om_skarp driftkod
 
-# Bygg SQL:en i python, inte i skalet. Koderna kommer ur vår egen kod, men en
-# lista som citeras för hand i bash är fel ställe att lita på det.
-# Listan går som ARGUMENT, inte genom en pipe. "python3 -" läser sitt
-# program från stdin, så heredocen skriver över pipen och sys.stdin är tom -
-# ett fel som ser ut som en trasig kodlista.
-if ! HAR_KATALOG=$(sqlite3 -readonly data/links.db \
-        "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='name_registry';" 2>&1); then
-    avbryt "kunde inte läsa namnkatalogens schema: $HAR_KATALOG"
+NUVARANDE=$(grep -m1 '^SVKY_IMAGE=' "$ENVFIL" | cut -d= -f2-) || avbryt "föregående digest saknas i $ENVFIL."
+[[ "$NUVARANDE" =~ @sha256:[0-9a-f]{64}$ ]] || avbryt "föregående image måste vara låst till en digest."
+PROD_ID=$(docker compose "${PROD_ARGS[@]}" ps -q svky) || avbryt "kunde inte läsa produktionens appcontainer."
+PROD_IMAGE_ID=$(docker image inspect --format '{{.Id}}' "$NUVARANDE") || avbryt "föregående image saknas lokalt."
+if [ -z "$PROD_ID" ] ||
+    [ "$(docker inspect --format '{{.State.Running}} {{.Config.Image}} {{.Image}}' "$PROD_ID")" != "true $NUVARANDE $PROD_IMAGE_ID" ]; then
+    avbryt "produktionens körande app avviker från $ENVFIL. Kontrollera appen före promotering."
 fi
-case "$HAR_KATALOG" in
-    0|1) ;;
-    *) avbryt "oväntat svar vid kontroll av namnkatalogens schema." ;;
-esac
-
-if ! FRAGA=$(python3 - "$KODER" "$HAR_KATALOG" <<'PY' 2>&1
-import json
-import sys
-
-koder = json.loads(sys.argv[1])
-if not isinstance(koder, list) or not koder:
-    raise SystemExit("tom eller trasig kodlista")
-i = ",".join("'" + k.replace("'", "''") + "'" for k in koder)
-# Meningen byggs i SQL:en. Raden går rakt in i felmeddelandet på
-# driftytan, och "links nyheter 3 4" är inte en mening någon kan handla på.
-def rad(tabell):
-    return (
-        f"SELECT '{tabell}: ' || code || ' (status ' || status || "
-        f"', ägare ' || COALESCE(owner_id, '-') || ')' "
-        f"FROM {tabell} WHERE lower(trim(code, char(9,10,11,12,13,32))) IN ({i})"
-    )
-
-
-fraga = [rad('links'), rad('bundles')]
-if sys.argv[2] == "1":
-    fraga.append(
-        "SELECT 'tjänst: ' || name || ' (post ' || owner_id || ')' "
-        f"FROM name_registry WHERE owner_type='service' AND name IN ({i})"
-    )
-print(" UNION ALL ".join(fraga) + ";")
-PY
-); then
-    avbryt "kunde inte tolka kandidatens kodlista: $FRAGA"
-fi
-
-if ! KROCKAR=$(sqlite3 -readonly -separator ' ' data/links.db "$FRAGA" 2>&1); then
-    avbryt "kunde inte fråga produktionsdatan om reserverade koder: ${KROCKAR//$'\n'/; }"
-fi
-
-if [ -n "$KROCKAR" ]; then
-    printf '%s\n' "$KROCKAR" >&2
-    notis "Promotion stoppad: kandidaten reserverar koder som redan är tagna." ops
-    # Krockarna följer med IN i felmeningen, inte bara till stderr. Meningen
-    # är det driftytan visar, och "se ovan" pekar på en journal ingen läser
-    # mitt i ett byte. Alla statusar rapporteras: en avaktiverad länk kan
-    # ägaren slå på igen, och blir då oåtkomlig utan att någon rört den.
-    avbryt "kandidaten reserverar koder som redan finns i produktionen: ${KROCKAR//$'\n'/; }. Byt kod på posten eller ta bort koden ur RESERVED_CODES före befordring."
-fi
-echo "  Reserverade:   inga krockar"
-steg "reserverade koder"
-
-if [ "${1:-}" != "--ja" ]; then
-    echo
-    echo "Torrkörning. Kör om med --ja för att genomföra."
+if [ "$NUVARANDE" = "$KANDIDAT" ]; then
+    PROD_HASH=$(compose_apphash "${PROD_ARGS[@]}") || avbryt "kunde inte läsa produktionens effektiva Compose-hash."
+    if ! korande_app "$PROD_ID" "$KANDIDAT" "$IMAGE_ID" "$PROD_HASH" || ! appens_wal "$PROD_ID"; then
+        avbryt "produktionen har samma digest men avvikande appkonfiguration eller WAL-filer."
+    fi
+    logga "Produktionen kör redan den versionen."
+    if [ "$SKARP" = 1 ]; then _skriv_steg klar; fi
     exit 0
 fi
 
-# --- 3. Färsk backup, och den ska gå att LÄSA ---------------------------
-# En backup som inte går att läsa är ingen backup. Kontrollen sker före
-# bytet: går den inte igenom ska ingenting ha ändrats.
+# Hämta före backupen, så en lång pull inte förlänger glappet mellan
+# namninventeringen och bytet. Produktionen kör vidare vid pullfel.
+if [ "$SKARP" = 1 ] && ! SVKY_IMAGE="$KANDIDAT" docker compose "${PROD_ARGS[@]}" pull -q svky; then
+    avbryt "kunde inte hämta kandidatens image. $ENVFIL och produktionens app är kvar på $NUVARANDE."
+fi
+
+# SQLite kopierar en ögonblicksbild, inklusive ändringar i källans WAL.
+# Gör kopian fristående innan containeranvändaren öppnar den skrivskyddat.
+if ! sqlite3 -readonly data/links.db ".backup '$TMP/links.db'"; then
+    avbryt "kunde inte ta backup av produktionsdatabasen."
+fi
+if ! LAGE=$(sqlite3 "$TMP/links.db" "PRAGMA journal_mode=DELETE; PRAGMA integrity_check;" 2>&1) ||
+    [ "$LAGE" != $'delete\nok' ]; then
+    avbryt "backupen går inte att läsa. $LAGE"
+fi
+chmod 600 "$TMP/links.db"
+SCHEMA_FORE=$(schema "$TMP/links.db") || avbryt "kunde inte läsa hela schemalistan i backupen."
+logga "Backupens integrity_check är godkänd."
+steg_om_skarp backup
+
+if INVENTERING=$(docker run --rm --pull never --network none --read-only \
+    --user "$(id -u):$(id -g)" --mount "type=bind,src=$TMP/links.db,dst=/backup.db,readonly" \
+    --entrypoint python "$KANDIDAT" -B -m app.namninventering /backup.db 2>"$TMP/inventering-fel"); then
+    printf '%s\n' "$INVENTERING"
+else
+    KOD=$?
+    if [ "$KOD" = 1 ] && [ -n "$INVENTERING" ]; then
+        avbryt "kandidatens namninventering hittade en krock. ${INVENTERING//$'\n'/ }"
+    fi
+    printf '%s\n' "$INVENTERING" >&2
+    cat "$TMP/inventering-fel" >&2
+    avbryt "kandidatens namninventering gick inte att köra mot backupen. ${INVENTERING//$'\n'/ }"
+fi
+steg_om_skarp namninventering
+
+if [ "$SKARP" = 0 ]; then
+    logga "Torrkörning. Kör om med --ja för att genomföra."
+    exit 0
+fi
+
+kontrollera_driftkod
+kontrollera_staging
+SCHEMA_LIVE=$(schema data/links.db) || avbryt "kunde inte läsa produktionens schema före bytet."
+[ "$SCHEMA_LIVE" = "$SCHEMA_FORE" ] ||
+    avbryt "produktionen ändrade schemalistan medan backupen provades. Kör promoteringen igen."
+
 mkdir -p "$BACKUPKATALOG"
-DUMP="$BACKUPKATALOG/links-$(date +%Y%m%d-%H%M%S).db"
-sqlite3 data/links.db ".backup '$DUMP'" || avbryt "kunde inte ta backup."
-LAGE=$(sqlite3 "$DUMP" "PRAGMA integrity_check;" 2>&1 || true)
-[ "$LAGE" = "ok" ] || avbryt "backupen går inte att läsa: $LAGE"
-logga "Backup: $DUMP (integrity_check ok)"
-steg backup
+DUMP=$(mktemp "$BACKUPKATALOG/links-$(date +%Y%m%d-%H%M%S)-XXXXXX.db") ||
+    avbryt "kunde inte skapa den permanenta backupfilen."
+cp "$TMP/links.db" "$DUMP" || avbryt "kunde inte spara backupen i $DUMP."
+logga "Backup finns i $DUMP."
+logga "Föregående version är $NUVARANDE. Schemalistan är [${SCHEMA_FORE//$'\n'/, }]."
+steg_om_skarp "föregående version"
 
-# --- 4. Logga föregående FÖRE bytet -------------------------------------
-# Efteråt är den borta ur env-filen, och vägen tillbaka med den.
-logga "Föregående version: ${NUVARANDE:-inget satt}"
-
-# Schemaversionen före bytet. Migrationerna körs av appen vid uppstart, så
-# den nya versionen kan hinna flytta schemat innan hälsokontrollen faller -
-# och en tyst återgång sätter då den GAMLA appen mot ett NYARE schema.
-# Additiva migrationer överlever det, men _drop_col finns och används.
-SCHEMA_FORE=$(sqlite3 data/links.db \
-    "SELECT COALESCE(MAX(version), 0) FROM schema_version;" 2>/dev/null || echo "?")
-logga "Schemaversion före: $SCHEMA_FORE"
-steg "föregående version"
-
-# --- 5. Byt -------------------------------------------------------------
-TMP=$(mktemp); trap 'rm -f "$TMP"' EXIT
-sed "s|^SVKY_IMAGE=.*|SVKY_IMAGE=$KANDIDAT|" "$ENVFIL" > "$TMP"
+MILJOTMP=$(mktemp "$ENVFIL.XXXXXX")
+cp --preserve=mode,ownership "$ENVFIL" "$MILJOTMP"
+sed "s|^SVKY_IMAGE=.*|SVKY_IMAGE=$KANDIDAT|" "$ENVFIL" > "$MILJOTMP"
 cp --preserve=mode,ownership "$ENVFIL" "$ENVFIL.forra"
-mv "$TMP" "$ENVFIL"; trap - EXIT
-
-docker compose pull -q svky
-docker compose up -d svky
+BYTER_ENV=1
+FEL="Kunde inte byta $ENVFIL."
+mv -f "$MILJOTMP" "$ENVFIL"
+FEL="Kunde inte kontrollera eller starta appen med den nya imagen."
+KONTROLL=$(compose_appkontroll "$KANDIDAT" "$ARBETSKATALOG/data" "${PROD_ARGS[@]}" 2>&1) ||
+    { FEL="$FEL $KONTROLL"; exit 1; }
+PROD_HASH=$(compose_apphash "${PROD_ARGS[@]}")
+docker compose "${PROD_ARGS[@]}" up -d --no-deps --no-build --pull never svky
 steg driftsatt
 
-# --- 6. Hälsa, och tillbaka om den inte kommer --------------------------
-# Här är avvägningen den OMVÄNDA mot staging: en trasig produktion får inte
-# stå kvar medan någon felsöker. Bara appen rullas tillbaka - databasen
-# nedgraderas aldrig automatiskt, för det kan kasta data. Är schemat
-# oförenligt med den gamla imagen krävs dumpen från steg 3 och en människa.
-for _ in $(seq "$VANTA"); do
-    if curl -fs -o /dev/null -m 3 "$HALSA"; then
+FEL="Produktionen svarade inte på hälsokontrollen inom ${VANTA}s."
+for ((i = 0; i < VANTA; i++)); do
+    NY_ID=$(docker compose "${PROD_ARGS[@]}" ps -q svky) || break
+    if korande_app "$NY_ID" "$KANDIDAT" "$IMAGE_ID" "$PROD_HASH" &&
+        curl -fs -o /dev/null -m 3 "$HALSA"; then
         steg hälsa
-        logga "Produktionen kör $KANDIDAT (commit ${COMMIT:-okänd})"
+        if ! appens_wal "$NY_ID"; then
+            FEL="Appen svarar, men kontrollen av TJANS_PUBLICERING och läsbara WAL/SHM-filer föll."
+            exit 1
+        fi
+        steg tjänsteberedskap
+        BYTER_ENV=0
+        logga "Produktionen kör $KANDIDAT ($(commitbesked "$COMMIT"))."
         steg klar
         exit 0
     fi
     sleep 1
 done
-
-logga "FEL: $HALSA svarade inte inom ${VANTA}s."
-docker compose logs --tail=60 svky || true
-
-if [ -z "$NUVARANDE" ]; then
-    avbryt "föregående version är okänd - produktionen kör den NYA versionen trots misslyckad kontroll."
-fi
-
-SCHEMA_EFTER=$(sqlite3 data/links.db \
-    "SELECT COALESCE(MAX(version), 0) FROM schema_version;" 2>/dev/null || echo "?")
-
-# Har schemat flyttat sig är en tyst återgång FEL svar. Den gamla appen
-# möter då ett schema den inte känner igen, och en migration som tagit bort
-# en kolumn går inte att önska tillbaka. Databasen nedgraderas aldrig
-# automatiskt - det kan kasta data, och en människa ska välja.
-if [ "$SCHEMA_FORE" != "$SCHEMA_EFTER" ]; then
-    logga "RULLAR INTE TILLBAKA: schemat gick från $SCHEMA_FORE till $SCHEMA_EFTER."
-    logga "Den gamla appen känner inte igen det schemat. Produktionen kör den"
-    logga "NYA versionen och är trasig. Detta kräver en människa:"
-    logga "  backup före bytet: $DUMP"
-    logga "  föregående image:  $NUVARANDE"
-    logga "  föregående env:    $ENVFIL.forra"
-    notis "Promotion misslyckades OCH schemat ändrades. Manuell åtgärd krävs." alert
-    exit 1
-fi
-
-logga "Schemat oförändrat ($SCHEMA_FORE). Rullar tillbaka."
-mv "$ENVFIL.forra" "$ENVFIL"
-docker compose up -d svky
-logga "Tillbaka på $NUVARANDE."
+docker compose "${PROD_ARGS[@]}" logs --tail=60 svky || true
 exit 1

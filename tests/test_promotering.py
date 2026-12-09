@@ -1,436 +1,503 @@
-"""Promoteringen: att den vägrar rätt saker, och i rätt ordning.
+"""Kör båda skripten mot riktiga Git- och SQLite-data med en Docker-attrapp."""
 
-Skillnaden mot en vanlig deploy är kontrollerna, inte kommandona. Proven
-riktar sig därför mot dem, och mot ordningen mellan dem - en backup som tas
-efter bytet är ingen backup, och en signaturkontroll efter bytet är ingen
-grind.
-"""
-
+import json
 import os
 import shutil
 import sqlite3
-import stat
 import subprocess
+import sys
 from pathlib import Path
+from textwrap import dedent
 
 import pytest
 
 REPOROT = Path(__file__).resolve().parents[1]
-SKRIPT = REPOROT / "drift/svky-promotera.sh"
-KOD = SKRIPT.read_text()
-
 KANDIDAT = "ghcr.io/armandur/svky.se@sha256:" + "c" * 64
 PROD = "ghcr.io/armandur/svky.se@sha256:" + "d" * 64
 
 
-def _attrapp(sokvag: Path, kropp: str) -> None:
-    sokvag.write_text(f"#!/usr/bin/env bash\n{kropp}\n")
-    sokvag.chmod(sokvag.stat().st_mode | stat.S_IEXEC)
+def _skript(fil, skal, kod):
+    fil.write_text(f"#!{skal}\n{dedent(kod)}")
+    fil.chmod(0o755)
+
+
+def _git(yta, *args):
+    return subprocess.check_output(["git", "-C", str(yta), *args], text=True).strip()
+
+
+def _docker():
+    import hashlib
+    import re
+
+    args = sys.argv[1:]
+    yta = Path.cwd()
+    lage = json.loads((yta / "scenario.json").read_text())
+    with (yta / "docker.log").open("a") as logg:
+        print(" ".join(args), file=logg)
+    kandidat = lage["kandidat"]
+    prod = lage["prod"]
+
+    def image_id(digest):
+        return "sha256:" + digest[-64:]
+
+    def korande(projekt):
+        tillstand = yta / (projekt + ".json")
+        if tillstand.exists():
+            return json.loads(tillstand.read_text())
+        if projekt == "stage":
+            return "stage1", lage.get("stage_image", kandidat)
+        return "prod1", lage.get("prod_image", prod)
+
+    def spara(projekt, id_, digest):
+        (yta / (projekt + ".json")).write_text(json.dumps([id_, digest]))
+
+    def apphash(digest):
+        return hashlib.sha256(digest.encode()).hexdigest()
+
+    if args[0] == "compose":
+        stage = args[args.index("-p") + 1] == "svky-staging"
+        projekt = "stage" if stage else "prod"
+        envfil = Path(args[args.index("--env-file") + 1])
+        kommando = args[args.index("--env-file") + 2]
+        digest = os.environ.get("SVKY_IMAGE") or re.search(
+            r"^SVKY_IMAGE=(.*)$", envfil.read_text(), re.M
+        ).group(1)
+        id_, _ = korande(projekt)
+        if kommando == "ps":
+            print(id_)
+        elif kommando == "config":
+            if "--hash" in args:
+                print("svky", apphash(digest))
+            else:
+                composefil = Path(args[args.index("-f") + 1])
+                konfig = json.loads(composefil.read_text())
+                app = konfig["services"]["svky"]
+                app["image"] = lage.get(
+                    "stage_config_image" if stage else "prod_config_image", digest
+                )
+                if not stage and lage.get("prod_config_publicering_av"):
+                    app["environment"]["TJANS_PUBLICERING"] = "0"
+                print(json.dumps(konfig))
+        elif kommando == "pull" and lage.get("pull_fel"):
+            sys.exit(1)
+        elif kommando == "up":
+            if stage:
+                spara(projekt, "stage2", digest)
+                sys.exit(lage.get("stage_startfel", 0))
+            if digest == kandidat:
+                spara(projekt, "prod2", digest)
+                if lage.get("andra_schema"):
+                    with sqlite3.connect("data/links.db") as db:
+                        db.execute("INSERT INTO schema_version VALUES (16)")
+                if lage.get("tappa_schema"):
+                    with sqlite3.connect("data/links.db") as db:
+                        db.execute("DROP TABLE schema_version")
+                if lage.get("signal"):
+                    os.kill(os.getppid(), 15)
+                sys.exit(lage.get("startfel", 0))
+            if lage.get("backfel"):
+                sys.exit(1)
+            spara(projekt, "prod3", prod)
+    elif args[:2] == ["image", "inspect"]:
+        print(lage.get("revision") if "revision" in args[-2] else image_id(args[-1]))
+    elif args[0] == "ps":
+        print(korande("stage" if "project=svky-staging" in " ".join(args) else "prod")[0])
+    elif args[0] == "inspect":
+        projekt = "stage" if args[-1].startswith("stage") else "prod"
+        _, digest = korande(projekt)
+        if "config-hash" in args[-2]:
+            hash_ = (
+                lage.get("stage_hash", apphash(digest)) if projekt == "stage" else apphash(digest)
+            )
+            print("true", digest, image_id(digest), hash_)
+        elif "State.Status" in args[-2]:
+            print(f"{digest} (running)")
+        elif args[-2] == "{{.Config.Image}}":
+            print(digest)
+        elif args[-2] == "{{.State.Running}} {{.Config.Image}}":
+            print("true", digest)
+        elif args[-2] == "{{.State.Running}} {{.Image}}":
+            print("true", image_id(digest))
+        else:
+            print("true", digest, image_id(digest))
+    elif args[0] == "run":
+        assert "--network" in args and "none" in args and "--read-only" in args
+        assert "--pull" in args and "never" in args
+        assert args[-3:] == ["-m", "app.namninventering", "/backup.db"]
+        mount = args[args.index("--mount") + 1]
+        backup = re.fullmatch(r"type=bind,src=(.*),dst=/backup.db,readonly", mount)[1]
+        assert Path(backup).resolve() != (yta / "data/links.db").resolve()
+        if lage.get("inventeringsfel"):
+            sys.exit(125)
+        sys.exit(subprocess.call([sys.executable, "-m", "app.namninventering", backup]))
+    elif args[0] == "exec":
+        assert "TJANS_PUBLICERING" in args[-1]
+        assert "links.db-wal" in args[-1] and "links.db-shm" in args[-1]
+        sys.exit(lage.get("wal_fel", 0))
+    elif args[0] == "stop" and lage.get("stoppfel"):
+        sys.exit(1)
 
 
 @pytest.fixture
 def arbetsyta(tmp_path):
-    (tmp_path / "drift").mkdir()
-    (tmp_path / "data").mkdir()
-    (tmp_path / ".env").write_text(f"SECRET_KEY=prov\nSVKY_IMAGE={PROD}\n")
-    _attrapp(tmp_path / "drift/svky-verifiera.sh", "exit 0")
-    # docker-attrapp: ps ger ett id, inspect ger kandidaten
-    bin_ = tmp_path / "bin"
-    bin_.mkdir()
-    _attrapp(bin_ / "docker", f'''
-case "$*" in
-  run*RESERVED_CODES*)
-     # Kandidatens kodlista. Exitkoden läggs i koder-exit.txt så ett prov
-     # kan pröva vad som händer när imagen inte går att läsa.
-     cat "$SVKY_ARBETSKATALOG/koder.txt" 2>/dev/null || echo '["nyheter","swish"]'
-     exit $(cat "$SVKY_ARBETSKATALOG/koder-exit.txt" 2>/dev/null || echo 0) ;;
-  *" ps -q svky"*) echo "container123" ;;
-  *inspect*revision*) echo "abc1234" ;;
-  *inspect*) echo "{KANDIDAT}" ;;
-  *) echo "docker $*" >> "$PWD/docker-anrop.log" ;;
-esac
-''')
-    # Schemafrågan besvaras ur en fil, en rad per anrop, så ett prov kan
-    # låta schemat flytta sig mitt i körningen.
-    (tmp_path / "schemasvar.txt").write_text("7\n7\n")
-    _attrapp(bin_ / "sqlite3", '''
-case "$*" in
-  *integrity_check*) echo ok ;;
-  *sqlite_schema*) echo 0 ;;
-  *"FROM links WHERE lower(trim(code"*)
-     # Krockarna, en rad per träff. Exitkoden separat: tom utdata från en
-     # FALLERAD fråga får aldrig läsas som "inga krockar".
-     cat "$SVKY_ARBETSKATALOG/krockar.txt" 2>/dev/null || true
-     exit $(cat "$SVKY_ARBETSKATALOG/krockar-exit.txt" 2>/dev/null || echo 0) ;;
-  *schema_version*)
-     n=$(cat "$SVKY_ARBETSKATALOG/schemaraknare" 2>/dev/null || echo 1)
-     sed -n "${n}p" "$SVKY_ARBETSKATALOG/schemasvar.txt"
-     echo $((n + 1)) > "$SVKY_ARBETSKATALOG/schemaraknare" ;;
-esac''')
-    _attrapp(bin_ / "curl", "exit 1")  # hälsan svarar aldrig
-    # Kör alla hälsokontroller utan att vänta mellan försöken.
-    _attrapp(bin_ / "sleep", "exit 0")
-    return tmp_path
+    import inspect
+
+    yta = tmp_path
+    (yta / "data").mkdir()
+    (yta / "data-staging").mkdir()
+    (yta / "drift").mkdir()
+    (yta / "bin").mkdir()
+    (yta / "steg").mkdir()
+    (yta / ".env").write_text(f"SECRET_KEY=prov\nSVKY_IMAGE={PROD}\n")
+    (yta / ".env.staging").write_text(f"SECRET_KEY=prov\nSVKY_IMAGE={KANDIDAT}\n")
+    for fil in ("svky-promotera.sh", "svky-uppdatera-staging.sh", "svky-driftskontroll.sh"):
+        shutil.copy(REPOROT / "drift" / fil, yta / "drift" / fil)
+    _skript(
+        yta / "drift/svky-verifiera.sh",
+        "/usr/bin/env bash",
+        """
+        [ ! -e avvisad-signatur ]
+    """,
+    )
+    _skript(
+        yta / "drift/svky-digest.sh",
+        "/usr/bin/env bash",
+        f"""
+        echo {KANDIDAT}
+    """,
+    )
+    kod = inspect.getsource(_docker)
+    _skript(
+        yta / "bin/docker",
+        sys.executable,
+        "import json, os, sqlite3, subprocess, sys\nfrom pathlib import Path\n"
+        + kod
+        + "\n_docker()\n",
+    )
+    _skript(yta / "bin/curl", "/usr/bin/env bash", "\n[ -e frisk ]\n")
+    _skript(yta / "bin/sleep", "/usr/bin/env bash", "\nexit 0\n")
+    for fil, data in [
+        ("docker-compose.yml", "data"),
+        ("docker-compose.staging.yml", "data-staging"),
+    ]:
+        (yta / fil).write_text(
+            json.dumps(
+                {
+                    "services": {
+                        "svky": {
+                            "environment": {"TJANS_PUBLICERING": "1"},
+                            "volumes": [
+                                {"type": "bind", "source": str(yta / data), "target": "/app/data"},
+                                {
+                                    "type": "volume",
+                                    "target": "/app/tjanstestatus",
+                                    "read_only": True,
+                                },
+                            ],
+                        }
+                    }
+                }
+            )
+        )
+    with sqlite3.connect(yta / "data/links.db") as db:
+        for tabell in ("links", "bundles"):
+            db.execute(f"CREATE TABLE {tabell} (id INTEGER, code TEXT, status INTEGER)")
+        db.execute("CREATE TABLE schema_version (version INTEGER PRIMARY KEY)")
+        db.executemany("INSERT INTO schema_version VALUES (?)", [(7,), (17,)])
+    _git(yta, "init", "-q")
+    _git(yta, "add", "drift", "docker-compose.yml", "docker-compose.staging.yml")
+    _commit(yta, "Matchande driftkod")
+    _scenario(yta, kandidat=KANDIDAT, prod=PROD, revision=_git(yta, "rev-parse", "HEAD"))
+    return yta
 
 
-def _kor(arbetsyta: Path, *args) -> subprocess.CompletedProcess:
-    miljo = {
-        **os.environ,
-        "PATH": f"{arbetsyta / 'bin'}:{os.environ['PATH']}",
-        "SVKY_ARBETSKATALOG": str(arbetsyta),
-        "SVKY_STEGKATALOG": os.devnull,
-        "SVKY_PROD_VANTA": "1",
-    }
-    return subprocess.run(
-        ["bash", str(SKRIPT), *args], capture_output=True, text=True,
-        env=miljo, timeout=60,
+def _commit(yta, amne, *args):
+    _git(
+        yta,
+        "-c",
+        "user.name=Prov",
+        "-c",
+        "user.email=prov@example.net",
+        "commit",
+        "-qm",
+        amne,
+        *args,
     )
 
 
-def test_torrkorning_andrar_ingenting(arbetsyta):
-    """Utan --ja ska skriptet bara berätta. Ett verktyg som gör något innan
-    man bett om det slutar man köra."""
+def _scenario(yta, **falt):
+    fil = yta / "scenario.json"
+    lage = json.loads(fil.read_text()) if fil.exists() else {}
+    fil.write_text(json.dumps({**lage, **falt}))
+
+
+def _kor(yta, *args, staging=False):
+    miljo = {
+        **os.environ,
+        "PATH": f"{yta / 'bin'}:{os.environ['PATH']}",
+        "PYTHONPATH": str(REPOROT),
+        "SVKY_ARBETSKATALOG": str(yta),
+        "SVKY_STEGKATALOG": str(yta / "steg"),
+        "SVKY_PROD_VANTA": "1",
+        "SVKY_STAGING_VANTA": "1",
+        "SVKY_STAGING_LASFIL": str(yta / "staging.las"),
+        "SVKY_STAGING_OSIGNERAD_FIL": str(yta / "osignerad-sedan"),
+        "NTFY_URL": "",
+        "NTFY_TOKEN": "",
+    }
+    fil = "svky-uppdatera-staging.sh" if staging else "svky-promotera.sh"
+    return subprocess.run(
+        ["bash", str(yta / "drift" / fil), *args],
+        capture_output=True,
+        text=True,
+        env=miljo,
+        timeout=30,
+    )
+
+
+def _dockerlogg(yta):
+    fil = yta / "docker.log"
+    return fil.read_text() if fil.exists() else ""
+
+
+def _steg(yta):
+    return json.loads((yta / "steg/promotera.json").read_text())
+
+
+def _utan_byte(yta):
+    assert PROD in (yta / ".env").read_text()
+    assert " up -d " not in _dockerlogg(yta)
+
+
+def test_torrkorning_anvander_backup_utan_bestaende_skrivningar(arbetsyta):
     r = _kor(arbetsyta)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "Inga namnkrockar." in r.stdout and "Torrkörning" in r.stdout
+    _utan_byte(arbetsyta)
+    assert not (arbetsyta / "backups").exists()
+    assert not (arbetsyta / ".env.forra").exists()
+    assert not list((arbetsyta / "steg").iterdir())
 
-    assert r.returncode == 0
-    assert "Torrkörning" in r.stdout
-    assert PROD in (arbetsyta / ".env").read_text(), "bytte version utan --ja"
 
-
-def test_osignerad_kandidat_stoppar_allt(arbetsyta):
-    _attrapp(arbetsyta / "drift/svky-verifiera.sh", 'echo "no signatures found"; exit 10')
-
+def test_osignerad_kandidat_stoppar_fore_inventering(arbetsyta):
+    (arbetsyta / "avvisad-signatur").touch()
     r = _kor(arbetsyta, "--ja")
+    assert r.returncode != 0 and "signatur" in r.stdout
+    assert " run " not in _dockerlogg(arbetsyta)
+    assert not (arbetsyta / "backups").exists()
+    _utan_byte(arbetsyta)
 
-    assert r.returncode != 0
-    assert PROD in (arbetsyta / ".env").read_text(), "bytte trots avvisad signatur"
-    assert not (arbetsyta / "backups").exists(), "tog backup innan signaturen var godkänd"
 
-
-def test_olasbar_backup_stoppar_bytet(arbetsyta):
-    """En backup som inte går att läsa är ingen backup. Kontrollen sker före
-    bytet, så ingenting ska ha ändrats när den faller."""
-    _attrapp(arbetsyta / "bin/sqlite3",
-             'case "$*" in *sqlite_schema*) echo 0 ;; *integrity_check*) echo "malformed" ;; esac')
-
+def test_olasbar_backup_stoppar_fore_bytet(arbetsyta):
+    sqlite = shutil.which("sqlite3")
+    assert sqlite
+    _skript(
+        arbetsyta / "bin/sqlite3",
+        "/usr/bin/env bash",
+        f"""
+        if [[ "$*" == *integrity_check* ]]; then echo malformed; exit 0; fi
+        exec {sqlite} "$@"
+    """,
+    )
     r = _kor(arbetsyta, "--ja")
-
-    assert r.returncode != 0
-    assert "går inte att läsa" in r.stdout
-    assert PROD in (arbetsyta / ".env").read_text()
+    assert r.returncode != 0 and "backupen går inte att läsa" in r.stdout
+    _utan_byte(arbetsyta)
 
 
-def test_rullar_tillbaka_nar_halsan_uteblir(arbetsyta):
-    """Omvänd avvägning mot staging: en trasig produktion får inte stå kvar
-    medan någon felsöker. Gäller när schemat är OFÖRÄNDRAT."""
-    r = _kor(arbetsyta, "--ja")
-
-    assert r.returncode != 0
-    assert "Rullar tillbaka" in r.stdout
-    assert PROD in (arbetsyta / ".env").read_text(), "lämnade produktionen på den nya"
-
-
-# Migrationerna körs av appen vid uppstart, så den nya versionen kan hinna
-# flytta schemat innan hälsan faller. En tyst återgång sätter då den GAMLA
-# appen mot ett NYARE schema, och _drop_col finns redan i kodbasen.
-def test_rullar_INTE_tillbaka_nar_schemat_flyttat_sig(arbetsyta):
-    (arbetsyta / "schemasvar.txt").write_text("7\n8\n")
-
-    r = _kor(arbetsyta, "--ja")
-
-    assert r.returncode != 0
-    assert "RULLAR INTE TILLBAKA" in r.stdout
-    assert "7 till 8" in r.stdout
-    ny = (arbetsyta / ".env").read_text()
-    assert KANDIDAT in ny, "rullade tillbaka trots att schemat ändrats"
-    assert "backups/" in r.stdout, "sa inte var dumpen finns"
-
-
-def test_schemaversionen_lases_fore_bytet():
-    """Läses den efter bytet har migrationen redan kört, och jämförelsen
-    mäter ingenting."""
-    fore = KOD.index("SCHEMA_FORE=")
-    byte = KOD.index("docker compose up -d svky")
-    assert fore < byte
-
-
-def test_gor_ingenting_nar_versionen_redan_kors(arbetsyta):
-    (arbetsyta / ".env").write_text(f"SECRET_KEY=prov\nSVKY_IMAGE={KANDIDAT}\n")
-
-    r = _kor(arbetsyta, "--ja")
-
-    assert r.returncode == 0
-    assert "redan den versionen" in r.stdout
-
-
-# --- ordningen i koden, inte bara utfallet -------------------------------
-
-def test_signaturen_kontrolleras_fore_backupen_och_bytet():
-    verifiera = KOD.index("svky-verifiera.sh")
-    backup = KOD.index(".backup")
-    byte = KOD.index("docker compose up -d svky")
-    assert verifiera < backup < byte, "kontrollerna sker i fel ordning"
-
-
-def test_foregaende_version_loggas_fore_bytet():
-    """Efteråt är den borta ur env-filen, och vägen tillbaka med den."""
-    loggning = KOD.index("Föregående version")
-    byte = KOD.index("docker compose up -d svky")
-    assert loggning < byte
-
-
-def test_kandidaten_lases_ur_containern_inte_ur_env_filen():
-    """En kandidat från i förrgår säger ingenting om det som körs nu."""
-    assert "docker inspect --format '{{.Config.Image}}'" in KOD
-    assert 'KANDIDAT=$(grep' not in KOD
-
-
-def test_databasen_nedgraderas_aldrig():
-    """En alembic-liknande nedgradering kan kasta data. Rollbacken rör bara
-    appen, och det ska synas i koden."""
-    assert "up -d svky" in KOD
-    for ord_ in ("downgrade", "restore", "DROP TABLE"):
-        assert ord_ not in KOD
-
-
-def test_regeln_star_dar_migrationer_skrivs():
-    """En regel i en doc ingen öppnar är ingen regel. Den ska stå i
-    kommentaren ovanför MIGRATIONS-listan också."""
-    db = (REPOROT / "app/database.py").read_text()
-    assert "BAKÅTKOMPATIBEL" in db
-    assert "docs/migrationer.md" in db
-    assert (REPOROT / "docs/migrationer.md").exists()
-
-
-def test_krockande_kod_stoppar_promoteringen(arbetsyta):
-    """En kod som reserveras i efterhand tar en adress någon kan ha tryckt.
-
-    Efter bytet skuggar sidan länken och den slutar gå att klicka på - tyst,
-    för ingenting i appen märker det. Grinden ska stå före bytet, inte efter.
-    """
-    (arbetsyta / "krockar.txt").write_text("links: nyheter (status 3, ägare 4)\n")
-
-    r = _kor(arbetsyta, "--ja")
-
-    assert r.returncode != 0
-    assert "nyheter" in r.stderr
-    assert "AVBRUTET" in r.stdout + r.stderr
-    assert not (arbetsyta / "docker-anrop.log").exists() or \
-        "compose up" not in (arbetsyta / "docker-anrop.log").read_text()
-
-
-def test_krocken_syns_redan_i_torrkorningen(arbetsyta):
-    """Grinden ligger före --ja. Att först få veta vid skarp körning gör
-    torrkörningen till en sämre kopia av den skarpa."""
-    (arbetsyta / "krockar.txt").write_text("bundles: swish (status 1, ägare 2)\n")
-
-    r = _kor(arbetsyta)
-
-    assert r.returncode != 0
-    assert "swish" in r.stderr
-    assert "Torrkörning" not in r.stdout
+@pytest.mark.parametrize("skarpt", [False, True])
+def test_kandidatens_inventering_hittar_normaliserad_krock_i_wal(arbetsyta, skarpt):
+    db = sqlite3.connect(arbetsyta / "data/links.db")
+    try:
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("PRAGMA wal_autocheckpoint=0")
+        db.execute("INSERT INTO links VALUES (7, ' Gammal ', 3)")
+        db.execute("INSERT INTO bundles VALUES (9, 'GAMMAL', 2)")
+        db.commit()
+        r = _kor(arbetsyta, *(["--ja"] if skarpt else []))
+    finally:
+        db.close()
+    assert r.returncode != 0, r.stdout + r.stderr
+    assert "'gammal': link #7" in r.stdout and "bundle #9" in r.stdout
+    _utan_byte(arbetsyta)
+    if skarpt:
+        assert "'gammal': link #7" in _steg(arbetsyta)["fel"]
 
 
 def test_tjansteutkast_stoppar_ny_appvag(arbetsyta):
-    # Utan uppslag i katalogen ger torrkörningen exitkod 0.
-    # Använd SQLite på riktigt så provet mäter frågan skriptet bygger.
-    from app.namnkatalog import installera_namnkatalog, reservera_tjanstenamn
+    from app.namnkatalog import installera_namnkatalog
 
-    sqlite = shutil.which("sqlite3")
-    assert sqlite
-    (arbetsyta / "bin/sqlite3").unlink()
     with sqlite3.connect(arbetsyta / "data/links.db") as db:
-        for tabell in ("links", "bundles"):
-            db.execute(f"CREATE TABLE {tabell} (id INTEGER, code TEXT, status INTEGER, owner_id INTEGER)")
         installera_namnkatalog(db)
-        reservera_tjanstenamn(db, 28, "Ny-tjanst")
-    (arbetsyta / "koder.txt").write_text('["ny-tjanst"]')
-
+        db.execute("DELETE FROM name_registry WHERE name='swish'")
+        db.execute("INSERT INTO name_registry VALUES ('swish', 'service', 28)")
     r = _kor(arbetsyta)
-    assert r.returncode == 1, r.stdout + r.stderr
-    assert "tjänst: ny-tjanst (post 28)" in r.stderr
-    assert "Torrkörning" not in r.stdout
+    assert r.returncode != 0, r.stdout + r.stderr
+    assert "'swish': appväg, service #28" in r.stdout
+    _utan_byte(arbetsyta)
 
-    (arbetsyta / "koder.txt").write_text('["ny-tjanst-annat"]')
-    r = _kor(arbetsyta)
+
+def test_fel_i_inventeringen_stoppar_ocksa(arbetsyta):
+    _scenario(arbetsyta, inventeringsfel=True)
+    r = _kor(arbetsyta, "--ja")
+    assert r.returncode != 0 and "namninventering gick inte att köra" in r.stdout
+    _utan_byte(arbetsyta)
+
+
+def test_nyare_utcheckning_mot_aldre_staging_stoppar_med_bada_commitarna(arbetsyta):
+    kandidat = _git(arbetsyta, "rev-parse", "--short=8", "HEAD")
+    _commit(arbetsyta, "Nyare driftkod", "--allow-empty")
+    head = _git(arbetsyta, "rev-parse", "--short=8", "HEAD")
+    r = _kor(arbetsyta, "--ja")
+    assert r.returncode != 0 and "Utcheckningen ligger före staging" in r.stdout
+    assert f"{head} (Nyare driftkod)" in r.stdout
+    assert f"{kandidat} (Matchande driftkod)" in r.stdout
+    _utan_byte(arbetsyta)
+    assert not (arbetsyta / "backups").exists()
+
+
+@pytest.mark.parametrize("fil", ["docker-compose.yml", "drift/svky-promotera.sh"])
+def test_lokal_driftfil_avviker_trots_matchande_head(arbetsyta, fil):
+    with (arbetsyta / fil).open("a") as f:
+        f.write("\n# Lokal ändring\n")
+    r = _kor(arbetsyta, "--ja")
+    assert r.returncode != 0 and f"Driftfilen {fil} avviker" in r.stdout
+    _utan_byte(arbetsyta)
+
+
+@pytest.mark.parametrize(
+    ("scenario", "besked"),
+    [
+        ({"stage_config_image": PROD}, "Effektiv Compose använder inte kandidatens digest"),
+        ({"prod_config_publicering_av": True}, "Effektiv Compose saknar TJANS_PUBLICERING=1"),
+        ({"stage_hash": "annan-hash"}, "stagings körande app avviker"),
+    ],
+)
+def test_effektiv_compose_och_korande_staging_maste_matcha(arbetsyta, scenario, besked):
+    _scenario(arbetsyta, **scenario)
+    r = _kor(arbetsyta, "--ja")
+    assert r.returncode != 0 and besked in r.stdout
+    _utan_byte(arbetsyta)
+
+
+def test_samma_digest_i_env_men_annan_korande_prod_stoppar(arbetsyta):
+    (arbetsyta / ".env").write_text(f"SVKY_IMAGE={KANDIDAT}\n")
+    r = _kor(arbetsyta, "--ja")
+    assert r.returncode != 0 and "produktionens körande app avviker" in r.stdout
+    assert " up -d " not in _dockerlogg(arbetsyta)
+
+
+def test_samma_digest_med_matchande_korande_prod_hoppar_over_byte(arbetsyta):
+    (arbetsyta / ".env").write_text(f"SVKY_IMAGE={KANDIDAT}\n")
+    _scenario(arbetsyta, prod_image=KANDIDAT)
+    r = _kor(arbetsyta, "--ja")
+    assert r.returncode == 0 and "redan den versionen" in r.stdout
+    assert not (arbetsyta / "backups").exists()
+    assert " up -d " not in _dockerlogg(arbetsyta)
+
+
+def test_pullfel_lamnar_env_och_app_ororda(arbetsyta):
+    _scenario(arbetsyta, pull_fel=True)
+    r = _kor(arbetsyta, "--ja")
+    assert r.returncode != 0 and "kunde inte hämta kandidatens image" in r.stdout
+    _utan_byte(arbetsyta)
+
+
+@pytest.mark.parametrize("scenario", [{}, {"startfel": 1}, {"signal": True}])
+def test_backar_vid_fel_efter_envbytet_med_oforandrat_schema(arbetsyta, scenario):
+    _scenario(arbetsyta, **scenario)
+    r = _kor(arbetsyta, "--ja")
+    assert r.returncode != 0, r.stdout + r.stderr
+    assert f"Tillbaka på {PROD}" in r.stdout, r.stdout + r.stderr
+    assert PROD in (arbetsyta / ".env").read_text()
+    assert list((arbetsyta / "backups").glob("*.db"))
+    assert _steg(arbetsyta)["utfall"] == "fel"
+
+
+@pytest.mark.parametrize(
+    ("scenario", "schema"),
+    [
+        ({"andra_schema": True}, "[7, 16, 17]"),
+        ({"tappa_schema": True}, "[okänt]"),
+    ],
+)
+def test_backar_inte_om_schemalistan_andrats_eller_inte_kan_lasas(arbetsyta, scenario, schema):
+    _scenario(arbetsyta, **scenario)
+    r = _kor(arbetsyta, "--ja")
+    assert r.returncode != 0, r.stdout + r.stderr
+    assert "Schemat före var [7, 17]" in r.stdout and f"Schemat nu är {schema}" in r.stdout
+    assert f".env anger {KANDIDAT}" in r.stdout and f"Docker visar {KANDIDAT}" in r.stdout
+    assert KANDIDAT in (arbetsyta / ".env").read_text()
+    assert _steg(arbetsyta)["utfall"] == "fel"
+
+
+def test_misslyckad_backning_visar_bade_env_och_container(arbetsyta):
+    _scenario(arbetsyta, backfel=True)
+    r = _kor(arbetsyta, "--ja")
+    assert r.returncode != 0, r.stdout + r.stderr
+    assert f".env anger {PROD}" in r.stdout and f"Docker visar {KANDIDAT}" in r.stdout
+    assert ".env.forra" in _steg(arbetsyta)["fel"]
+
+
+def test_frisk_app_utan_wal_ger_fel_i_tjansteberedskap(arbetsyta):
+    (arbetsyta / "frisk").touch()
+    _scenario(arbetsyta, wal_fel=1)
+    r = _kor(arbetsyta, "--ja")
+    assert r.returncode != 0, r.stdout + r.stderr
+    steg = _steg(arbetsyta)
+    assert "hälsa" in steg["klara"] and "tjänsteberedskap" not in steg["klara"]
+    assert "WAL/SHM" in steg["fel"]
+
+
+def test_lyckad_promotering_visar_hela_forloppet(arbetsyta):
+    (arbetsyta / "frisk").touch()
+    r = _kor(arbetsyta, "--ja")
     assert r.returncode == 0, r.stdout + r.stderr
-
-
-def test_frageuttag_som_faller_stoppar_ocksa(arbetsyta):
-    """En kontroll som faller får aldrig läsas som ett godkänt svar.
-
-    Tom utdata betyder inga krockar, och exakt samma tomma utdata kommer
-    från en databas som inte gick att öppna.
-    """
-    (arbetsyta / "krockar-exit.txt").write_text("1\n")
-    (arbetsyta / "krockar.txt").write_text("unable to open database file\n")
-
-    r = _kor(arbetsyta, "--ja")
-
-    assert r.returncode != 0
-    assert "kunde inte fråga produktionsdatan" in r.stdout + r.stderr
-    # Orsaken ska med i MENINGEN, inte bara till stderr. Meningen är det
-    # driftytan visar, och ett fel utan orsak är samma återvändsgränd som
-    # en hänvisning till journalen.
-    assert "unable to open database" in (r.stdout + r.stderr).lower()
-
-
-def test_olasbar_image_stoppar_ocksa(arbetsyta):
-    """Kodlistan kommer ur kandidaten. Går den inte att läsa vet vi inte
-    vilka koder som blir upptagna - och då ska ingenting bytas."""
-    (arbetsyta / "koder-exit.txt").write_text("1\n")
-
-    r = _kor(arbetsyta, "--ja")
-
-    assert r.returncode != 0
-    assert "kunde inte läsa reserverade koder" in r.stdout + r.stderr
-
-
-def test_ren_kontroll_slapper_igenom(arbetsyta):
-    """Utan det här provet hade en trasig kontroll sett ut som ett
-    fungerande skydd: allt stoppas, alltså inga krockar släpps förbi."""
-    r = _kor(arbetsyta)
-
-    assert r.returncode == 0
-    assert "inga krockar" in r.stdout
-    assert "Torrkörning" in r.stdout
-
-
-def test_bada_tabellerna_fragas():
-    """Både links och bundles har unika koder. En krock i endera är en länk
-    någon tryckt som slutar fungera."""
-    assert "rad('links')" in KOD
-    assert "rad('bundles')" in KOD
-    assert "FROM {tabell} WHERE lower(trim(code" in KOD
-
-
-def test_databasen_lases_pa_varden_inte_i_containern():
-    """Första ansatsen monterade databasen read-only i kandidaten och föll:
-    SQLite behöver skapa en -shm-fil bredvid en WAL-databas även för att
-    läsa. Felet såg ut som saknad läsrätt."""
-    assert "-v " not in KOD[KOD.index("2b."):KOD.index("Reserverade:")]
-    assert "sqlite3 -readonly -separator" in KOD
-
-
-def test_bara_stdout_fangas_fran_imagen():
-    """Appen skriver en UserWarning om SECRET_KEY vid import. Med 2>&1 hade
-    en LYCKAD kontroll rapporterats som en krock."""
-    avsnitt = KOD[KOD.index("KODER=$(docker run"):KOD.index("Bygg SQL")]
-    assert "2>/dev/null" in avsnitt
-    assert "2>&1" not in avsnitt
-
-
-def test_kontrollen_fragar_kandidatens_lista():
-    """Det är den NYA versionen som avgör vilka koder som blir upptagna.
-    Frågas den gamla listan missas precis de koder som just tillkommit."""
-    assert '--entrypoint python "$KANDIDAT"' in KOD
-    assert "from app.config import RESERVED_CODES" in KOD
-
-
-def test_kontrollen_ligger_fore_bytet():
-    """Ordningen är hela poängen. En kontroll efter docker compose up är
-    ingen grind, bara en efterhandsanmärkning."""
-    assert KOD.index("RESERVED_CODES") < KOD.index('mv "$TMP" "$ENVFIL"')
-    assert KOD.index("RESERVED_CODES") < KOD.index('!= "--ja"')
-
-
-def _steg(arbetsyta: Path) -> dict:
-    import json
-
-    fil = arbetsyta / "steg/promotera.json"
-    return json.loads(fil.read_text()) if fil.exists() else {}
-
-
-@pytest.fixture
-def stegyta(arbetsyta):
-    """Arbetsytan med stegfilen pekad in i tmp_path."""
-    (arbetsyta / "steg").mkdir()
-    return arbetsyta
-
-
-def _kor_med_steg(arbetsyta: Path, *args) -> subprocess.CompletedProcess:
-    miljo = {
-        **os.environ,
-        "PATH": f"{arbetsyta / 'bin'}:{os.environ['PATH']}",
-        "SVKY_ARBETSKATALOG": str(arbetsyta),
-        "SVKY_STEGKATALOG": str(arbetsyta / "steg"),
-        "SVKY_PROD_VANTA": "1",
-    }
-    return subprocess.run(
-        ["bash", str(SKRIPT), *args], capture_output=True, text=True,
-        env=miljo, timeout=60,
-    )
-
-
-def test_forloppet_bockar_av_stegen(stegyta):
-    """Driftytan stod tyst i minuter och sa sedan bara att versionen var
-    oförändrad. Stegen är svaret på vad som faktiskt hände under tiden."""
-    _kor_med_steg(stegyta, "--ja")
-
-    forlopp = _steg(stegyta)
-
-    assert forlopp["klara"][:3] == ["kandidat", "signatur", "reserverade koder"]
-    assert "backup" in forlopp["klara"]
-    assert forlopp["alla"][-1] == "klar"
-
-
-def test_stoppad_kod_syns_som_fel_i_forloppet(stegyta):
-    """Orsaken ska stå i förloppet, inte bara i journalen.
-
-    Det var hela poängen: en promotering som stoppades sa 'produktionens
-    version är oförändrad, läs journalen' och ingenting mer.
-    """
-    (stegyta / "krockar.txt").write_text("links: nyheter (status 3, ägare 4)\n")
-
-    _kor_med_steg(stegyta, "--ja")
-
-    forlopp = _steg(stegyta)
-    assert forlopp["utfall"] == "fel"
-    # Krocken själv, inte bara "något gick fel". Meningen är det driftytan
-    # visar, och den ska räcka för att veta vilken länk som stod i vägen.
-    assert "nyheter" in forlopp["fel"]
-    assert "ägare 4" in forlopp["fel"]
-    # Signaturen hann bli klar, kodkontrollen inte. Skillnaden är det som
-    # säger var det tog stopp.
-    assert "signatur" in forlopp["klara"]
-    assert "reserverade koder" not in forlopp["klara"]
-
-
-def test_rollback_star_inte_i_steglistan():
-    """Rollback hör till felvägen. I 'steg X av N' för en lyckad publicering
-    hade den fått listan att se längre ut än den är."""
-    assert "rollback" not in KOD[KOD.index("STEG_ALLA=("):KOD.index("STEG_KLARA=()")]
-
-
-def test_tidsstampeln_skrivs_vid_varje_steg(stegyta):
-    """'startad' ensam rör sig aldrig, och ett dött jobb hade sett pågående
-    ut för evigt."""
-    _kor_med_steg(stegyta)
-
-    assert _steg(stegyta)["uppdaterad"]
-
-
-def test_stegfilen_ar_lasbar_for_ytan(stegyta):
-    """Ytan kör som någon annan än jobbet. En fil den inte kan läsa är samma
-    sak som ingen fil."""
-    _kor_med_steg(stegyta)
-
-    lage = (stegyta / "steg/promotera.json").stat().st_mode
-    assert lage & stat.S_IROTH, "stegfilen är inte läsbar för andra"
-
-
-def test_avslutat_jobb_sager_klar(stegyta):
-    """Ett jobb som gått hela vägen ska inte stå kvar som pågående.
-
-    Felsökningsdatan bär utfallet, och 'kor' för en avslutad promotering
-    säger att något fortfarande händer.
-    """
-    (stegyta / "bin/curl").write_text("#!/usr/bin/env bash\nexit 0\n")
-    (stegyta / "bin/curl").chmod(0o755)
-
-    _kor_med_steg(stegyta, "--ja")
-
-    forlopp = _steg(stegyta)
+    assert KANDIDAT in (arbetsyta / ".env").read_text()
+    forlopp = _steg(arbetsyta)
     assert forlopp["klara"] == forlopp["alla"]
-    assert forlopp["utfall"] == "klar"
-    assert forlopp["pagaende"] is None
+    assert forlopp["utfall"] == "klar" and forlopp["pagaende"] is None
+    assert forlopp["uppdaterad"]
+    assert (arbetsyta / "steg/promotera.json").stat().st_mode & 0o004
+    logg = _dockerlogg(arbetsyta)
+    assert logg.index("app.namninventering") < logg.index(" up -d ")
+
+
+def test_staging_vagrar_ny_image_med_aldre_driftkod(arbetsyta, tmp_path_factory):
+    gammal = _git(arbetsyta, "rev-parse", "HEAD")
+    origin = tmp_path_factory.mktemp("origin")
+    _git(arbetsyta, "clone", "-q", str(arbetsyta), str(origin))
+    _commit(origin, "Ny stagingkandidat", "--allow-empty")
+    ny = _git(origin, "rev-parse", "HEAD")
+    _git(arbetsyta, "remote", "add", "origin", str(origin))
+    _scenario(arbetsyta, revision=ny, stage_image=PROD)
+    (arbetsyta / ".env.staging").write_text(f"SVKY_IMAGE={PROD}\n")
+    r = _kor(arbetsyta, staging=True)
+    assert r.returncode == 42, r.stdout + r.stderr
+    assert f"{gammal[:8]} (Matchande driftkod)" in r.stdout
+    assert f"{ny[:8]} (Ny stagingkandidat)" in r.stdout
+    assert "Hämta driftkod" in r.stdout
+    assert _git(arbetsyta, "rev-parse", "HEAD") == gammal
+    git_status = subprocess.run(
+        ["git", "-C", str(arbetsyta), "cat-file", "-e", ny], capture_output=True
+    )
+    assert git_status.returncode != 0, "timern skrev kandidatens Git-objekt till utcheckningen"
+    assert PROD in (arbetsyta / ".env.staging").read_text()
+    assert " up -d " not in _dockerlogg(arbetsyta)
+
+
+@pytest.mark.parametrize(("envdigest", "startfel"), [(PROD, 0), (PROD, 1), (KANDIDAT, 0)])
+def test_staging_startar_matchande_image_och_redovisar_fel(arbetsyta, envdigest, startfel):
+    (arbetsyta / ".env.staging").write_text(f"SVKY_IMAGE={envdigest}\n")
+    (arbetsyta / ".env.staging.forra").write_text(f"SVKY_IMAGE={PROD}\n")
+    (arbetsyta / "frisk").touch()
+    minnesfil = arbetsyta / "osignerad-sedan"
+    minnesfil.write_text(f"{KANDIDAT} 123\n")
+    _scenario(arbetsyta, stage_image=PROD, stage_startfel=startfel)
+    r = _kor(arbetsyta, staging=True)
+    assert r.returncode == startfel, r.stdout + r.stderr
+    assert KANDIDAT in (arbetsyta / ".env.staging").read_text()
+    assert PROD in (arbetsyta / ".env.staging.forra").read_text()
+    assert not minnesfil.exists()
+    if startfel:
+        assert f".env.staging anger {KANDIDAT}" in r.stdout
+        assert f"Docker visar {KANDIDAT}" in r.stdout

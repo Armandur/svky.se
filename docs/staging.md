@@ -89,10 +89,22 @@ produktionens, vilket är rätt håll att fela åt.
 
 ## Staging uppdaterar sig själv
 
-En timer på servern kollar var femte minut om `:latest` pekar på en ny
-digest, verifierar signaturen och byter om den gör det. Är digesten
-oförändrad händer ingenting, och ingenting skrivs - en rad i journalen
-betyder därför att något faktiskt hände.
+En timer kollar var femte minut om `:latest` pekar på en ny digest. När
+staging redan kör imagen med fungerande WAL-kontroll är timern tyst.
+
+1. Timern verifierar signaturen och hämtar imagen med digesten.
+2. Den jämför imagens OCI-revision med Git HEAD. Den kontrollerar också
+   driftfilerna mot commitens innehåll.
+3. Den kontrollerar effektiv Compose före bytet. Appen måste få rätt
+   digest, datakatalog, skrivskyddad statusvolym och `TJANS_PUBLICERING=1`.
+4. Den byter env-filen atomärt och startar appen med den kontrollerade
+   Compose-filen. Den provar apphälsa och att appen kan läsa WAL-filerna.
+
+Vid versionsglapp visar driftytan att staging väntar på matchande driftkod.
+Journalen visar kandidatrevisionen och utcheckningens revision. Om Git
+saknar kandidatens ämnesrad frågar timern origin i en tillfällig katalog.
+Kör **Hämta driftkod** och starta sedan uppdateringen igen. Timern flyttar
+aldrig utcheckningen.
 
 **Servern hämtar, GitHub pushar inte.** Följden är att GitHub inte har någon
 åtkomst alls till värden: inget deploykonto, ingen sudoers-rad, ingen
@@ -119,10 +131,9 @@ journalctl -u svky-staging-uppdatera.service -f
 sudo systemctl start svky-staging-uppdatera.service   # kör direkt, utan att vänta
 ```
 
-**Staging rullas inte tillbaka om hälsokontrollen faller.** Det är platsen
-där en trasig version ska få synas, ingen drabbas, och en återgång hade
-städat bort just det man behöver läsa. Jobbet skriver ut containerns sista
-sextio loggrader i stället. Föregående env-fil ligger kvar som
+Om en kontroll faller efter bytet lämnar timern staging för felsökning.
+Journalen visar vilken digest env-filen anger och vilken container Docker
+ser. Föregående env-fil ligger kvar som
 `.env.staging.forra` för den som ändå vill backa för hand.
 
 Notiser är valfria och kräver `NTFY_URL` och `NTFY_TOKEN` i
@@ -189,35 +200,40 @@ drift/svky-promotera.sh          # visar vad som skulle ske
 drift/svky-promotera.sh --ja     # genomför
 ```
 
-Torrkörningen skriver ut vad staging kör, vilken commit det är, vad
-produktionen kör och om signaturen håller. Den ändrar ingenting.
+Inför första bytet med grinden, kör **Hämta driftkod** och **Rulla ut drift/**.
+Kontrollera sedan att driftytan visar den hämtade driftkoden.
 
-Kontrollerna, i ordning, och de sker alla FÖRE bytet:
+Promoteringen läser kandidatens digest ur stagings container och verifierar
+signaturen. Utcheckningens HEAD måste matcha kandidatens OCI-revision exakt.
+Om driftkoden ligger före staging, uppdatera och prova staging före bytet.
+Om utcheckningen ligger efter, kör **Hämta driftkod**.
 
-1. **Kandidaten läses ur stagings container**, inte ur en fil. Filen säger
-   vad någon skrev dit, containern vad som verkligen startades - och en
-   kandidat från i förrgår säger ingenting om det som körs nu.
-2. **Signaturen verifieras igen.** Den kontrollen gjordes när staging bytte,
-   men det var då. Utan den här vore en rad i en fil ensam nog att avgöra vad
-   som körs i produktion.
-3. **Färsk backup av databasen, med `PRAGMA integrity_check`.** En backup som
-   inte går att läsa är ingen backup. Går den inte igenom avbryts allt innan
-   något ändrats.
-4. **Föregående digest loggas**, för efter bytet är den borta ur env-filen
-   och vägen tillbaka med den.
+Skriptet jämför driftfilerna med commitens innehåll och kontrollerar effektiv
+Compose för båda miljöerna. Stagings körande container måste matcha digest,
+image-ID och Compose-hash. Produktionen måste köra den föregående digest som
+står i env-filen. Samma digest räcker först när appens konfiguration och
+WAL-filer också stämmer.
 
-**Faller hälsokontrollen rullas appen tillbaka.** Här är avvägningen den
-omvända mot staging: en trasig produktion får inte stå kvar medan någon
-felsöker.
+Skriptet tar en konsekvent SQLite-backup och kräver godkänd
+`PRAGMA integrity_check`. Kandidatens `python -m app.namninventering` läser
+kopian med samma namnregler som migration 17. Åtgärda alla rapporterade
+krockar före bytet. Torrkörningen tar bara en tillfällig kopia och lämnar
+driftfiler, driftstatus och produktionens app orörda.
 
-Databasen nedgraderas aldrig automatiskt. Rollbacken byter bara image. Är
-schemat oförenligt med den gamla versionen krävs dumpen från steg 3 och en
-människa - `app/database.py` kör bara additiva migrationer, så det är
-osannolikt men inte omöjligt.
+Med `--ja` hämtar skriptet imagen före backupen. När namninventeringen
+är klar kontrollerar skriptet driftkoden och staging igen och sparar
+backupen. Det loggar föregående digest och hela listan i
+`schema_version`. Sedan byter det env-filen atomärt och startar bara
+appen. Efter start kontrollerar skriptet kandidatens identitet och apphälsa.
+Det kontrollerar därefter faktisk `TJANS_PUBLICERING=1` samt läsbara
+`links.db-wal` och `links.db-shm` i appcontainern. Driftytan visar
+apphälsa och tjänsteberedskap som två steg.
 
-Kan föregående digest inte läsas ut säger skriptet det rakt ut, och
-produktionen kör då den nya versionen trots misslyckad kontroll. Det ska inte
-gå att missa.
+Om pull faller ligger föregående env och app kvar. Vid fel efter env-bytet
+backar skriptet appen om hela schemalistan går att läsa och är oförändrad.
+Om schemat ändrats eller backningen faller visar skriptet aktuell env,
+observerad container, backup och föregående env. Då krävs manuell åtgärd.
+Skriptet återläser aldrig databasen automatiskt.
 
 Cosign installeras en gång:
 

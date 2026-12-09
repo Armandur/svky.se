@@ -88,6 +88,16 @@ def test_nyare_bygge_sager_vad_som_hander_harnast(tmp_path):
     assert "Staginguppdateraren hämtar det inom fem minuter" in html
 
 
+def test_stagingens_versionsglapp_visas_i_sidan_och_i_jobbeskedet(tmp_path):
+    fil = _skriv(tmp_path, uppdaterare={"resultat": "exit-code", "exitkod": "42"},
+                 senaste_bygge="ghcr.io/x@sha256:" + "c" * 64)
+    html = _ladda_yta(fil).fragment()
+    besked = "Staging väntar på matchande driftkod."
+    assert f'<p class="varning">{besked}' in html
+    assert f'data-stagingbesked="{besked}' in html
+    assert "Staginguppdateraren hämtar det inom fem minuter" not in html
+
+
 # Utan regeln blir flex-basis "auto", vilket kan bryta mellan label och knapp.
 def test_promoteringslabeln_tar_en_medveten_egen_rad():
     kod = (REPOROT / "drift/svky-driftyta.py").read_text()

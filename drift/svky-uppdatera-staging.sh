@@ -20,13 +20,22 @@ VANTA=${SVKY_STAGING_VANTA:-60}
 OSIGNERAD_FIL=${SVKY_STAGING_OSIGNERAD_FIL:-/var/lib/svky/osignerad-sedan}
 OSIGNERAD_TROSKEL=${SVKY_STAGING_OSIGNERAD_TROSKEL:-900}
 
+SKRIPT=$(realpath "${BASH_SOURCE[0]}")
 cd "$ARBETSKATALOG"
+ARBETSKATALOG=$PWD
+source drift/svky-driftskontroll.sh
+unset SVKY_IMAGE
 
 # Ett jobb åt gången. Timern kan fyra medan föregående körning väntar på
 # health, och två samtidiga byten av samma stack är inget att felsöka.
 exec 9>"${SVKY_STAGING_LASFIL:-/tmp/svky-uppdatera-staging.las}"
 if ! flock -n 9; then
     echo "En körning pågår redan, hoppar över."
+    exit 0
+fi
+exec 8< .
+if ! flock -n -x 8; then
+    echo "En promotering pågår redan, hoppar över."
     exit 0
 fi
 
@@ -53,11 +62,19 @@ notis() {
 NY=$(drift/svky-digest.sh "$TAGG")
 
 NUVARANDE=$(grep -m1 '^SVKY_IMAGE=' "$ENVFIL" 2>/dev/null | cut -d= -f2- || true)
+COMPOSE_ARGS=(--project-directory "$ARBETSKATALOG" -p "$PROJEKT" -f "$COMPOSE" --env-file "$ENVFIL")
 if [ "$NY" = "$NUVARANDE" ]; then
-    exit 0
+    ID=$(docker compose "${COMPOSE_ARGS[@]}" ps -q svky 2>/dev/null) ||
+        { logga "FEL: kunde inte läsa stagings appcontainer."; exit 1; }
+    if [ -n "$ID" ] &&
+        [ "$(docker inspect --format '{{.State.Running}} {{.Config.Image}}' "$ID")" = "true $NY" ] &&
+        appens_wal "$ID"; then
+        exit 0
+    fi
+    logga "Env-filen anger $NY. Staging behöver starta om för att köra imagen med WAL."
+else
+    logga "Ny version: $NY (hade $NUVARANDE)"
 fi
-
-logga "Ny version: $NY (hade $NUVARANDE)"
 
 # Glöm väntetiden när :latest pekar på en annan digest. Annars kan en gammal
 # tidpunkt få nästa image att larma direkt.
@@ -120,34 +137,101 @@ if ! rm -f "$OSIGNERAD_FIL"; then
     exit 1
 fi
 
-# Skriv om raden atomärt. En halvskriven env-fil hade tagit ner stacken vid
-# nästa kommando, inklusive det som skulle laga den.
-TMP=$(mktemp)
-trap 'rm -f "$TMP"' EXIT
-if grep -q '^SVKY_IMAGE=' "$ENVFIL"; then
-    sed "s|^SVKY_IMAGE=.*|SVKY_IMAGE=$NY|" "$ENVFIL" > "$TMP"
-else
-    cat "$ENVFIL" > "$TMP"
-    echo "SVKY_IMAGE=$NY" >> "$TMP"
+TMP=$(mktemp -d)
+MILJOTMP=
+BYTER_ENV=0
+FEL="Staginguppdateringen avbröts."
+avsluta() {
+    local kod=$? miljodigest korande
+    trap - EXIT
+    trap '' INT TERM
+    if [ "$BYTER_ENV" = 1 ]; then
+        miljodigest=$(grep -m1 '^SVKY_IMAGE=' "$ENVFIL" | cut -d= -f2-) || miljodigest="okänd"
+        korande=$(observerad_version "$PROJEKT" 2>/dev/null) || korande="kunde inte läsa appcontainern"
+        logga "FEL: $FEL"
+        logga "$ENVFIL anger $miljodigest. Docker visar $korande."
+        if [ -f "$ENVFIL.forra" ]; then logga "Föregående env finns i $ENVFIL.forra."; fi
+        notis "Staginguppdateringen misslyckades. Läget finns i journalen." alert
+    fi
+    if [ -n "$MILJOTMP" ]; then rm -f "$MILJOTMP"; fi
+    rm -rf "$TMP"
+    exit "$kod"
+}
+trap avsluta EXIT
+trap 'FEL="Staginguppdateringen avbröts av en signal."; logga "$FEL"; exit 1' INT TERM
+
+if ! docker pull -q "$NY"; then
+    logga "AVVISAD: kunde inte hämta $NY. $ENVFIL och stagingappen är oförändrade."
+    exit 1
 fi
-cp --preserve=mode,ownership "$ENVFIL" "$ENVFIL.forra"
-mv "$TMP" "$ENVFIL"
-trap - EXIT
+COMMIT=$(image_revision "$NY") || exit 1
+# Driftytan visar ett särskilt besked för exitkod 42.
+if ! KONTROLL=$(driftrevision "$COMMIT" staging); then
+    logga "AVVISAD: $KONTROLL"
+    exit 42
+fi
+for fil in svky-uppdatera-staging.sh svky-driftskontroll.sh svky-verifiera.sh svky-digest.sh; do
+    if ! KONTROLL=$(fast_driftfil "$COMMIT" "drift/$fil" "$TMP/$fil"); then
+        logga "AVVISAD: $KONTROLL"
+        exit 42
+    fi
+done
+if ! KONTROLL=$(fast_driftfil "$COMMIT" "$COMPOSE" "$TMP/staging.yml"); then
+    logga "AVVISAD: $KONTROLL"
+    exit 42
+fi
+if ! cmp -s "$SKRIPT" "$TMP/svky-uppdatera-staging.sh"; then
+    logga "AVVISAD: det körande staginguppdaterarskriptet avviker från kandidatens commit."
+    exit 42
+fi
 
-COMPOSE_ARGS=(-p "$PROJEKT" -f "$COMPOSE" --env-file "$ENVFIL")
-docker compose "${COMPOSE_ARGS[@]}" pull -q svky
-docker compose "${COMPOSE_ARGS[@]}" up -d svky
+COMPOSE_ARGS=(--project-directory "$ARBETSKATALOG" -p "$PROJEKT" -f "$TMP/staging.yml" --env-file "$ENVFIL")
+if ! KONTROLL=$(SVKY_IMAGE="$NY" compose_appkontroll "$NY" "$ARBETSKATALOG/data-staging" "${COMPOSE_ARGS[@]}" 2>&1); then
+    logga "AVVISAD: $KONTROLL"
+    exit 1
+fi
+if ! KONTROLL=$(driftrevision "$COMMIT" staging); then
+    logga "AVVISAD: $KONTROLL"
+    exit 42
+fi
+IMAGE_ID=$(docker image inspect --format '{{.Id}}' "$NY")
 
+MILJOTMP=$(mktemp "$ENVFIL.XXXXXX")
+cp --preserve=mode,ownership "$ENVFIL" "$MILJOTMP"
+if grep -q '^SVKY_IMAGE=' "$ENVFIL"; then
+    sed "s|^SVKY_IMAGE=.*|SVKY_IMAGE=$NY|" "$ENVFIL" > "$MILJOTMP"
+else
+    printf '\nSVKY_IMAGE=%s\n' "$NY" >> "$MILJOTMP"
+fi
+if [ "$NUVARANDE" != "$NY" ]; then
+    cp --preserve=mode,ownership "$ENVFIL" "$ENVFIL.forra"
+fi
+BYTER_ENV=1
+FEL="Kunde inte byta $ENVFIL."
+mv -f "$MILJOTMP" "$ENVFIL"
+FEL="Kunde inte kontrollera eller starta staging med den nya imagen."
+KONTROLL=$(compose_appkontroll "$NY" "$ARBETSKATALOG/data-staging" "${COMPOSE_ARGS[@]}" 2>&1) ||
+    { FEL="$FEL $KONTROLL"; exit 1; }
+HASH=$(compose_apphash "${COMPOSE_ARGS[@]}")
+docker compose "${COMPOSE_ARGS[@]}" up -d --no-build svky
+
+FEL="Staging svarade inte på hälsokontrollen inom ${VANTA}s."
 for _ in $(seq "$VANTA"); do
     # -fs, inte -fsS. Loopen frågar en gång i sekunden medan appen startar,
     # och -S skriver ut varje misslyckat försök. Journalen fylldes då med
     # "Recv failure" mitt i en LYCKAD deploy, vilket lär en att läsa förbi
     # röda rader. Utfallet loggas i stället en gång, efter loopen.
-    if curl -fs -o /dev/null -m 3 "$HALSA"; then
+    ID=$(docker compose "${COMPOSE_ARGS[@]}" ps -q svky) || break
+    if korande_app "$ID" "$NY" "$IMAGE_ID" "$HASH" && curl -fs -o /dev/null -m 3 "$HALSA"; then
+        if ! appens_wal "$ID"; then
+            FEL="Staging svarar, men kontrollen av TJANS_PUBLICERING och läsbara WAL/SHM-filer föll."
+            exit 1
+        fi
         # Ingen notis vid lyckad uppdatering. Den sker vid varje push till
         # main, och policyns nivå "titta idag" kräver handpåläggning - det
         # gör en lyckad deploy inte. En kanal som mest bär bra nyheter
         # slutar man öppna. Journalen har raden.
+        BYTER_ENV=0
         logga "Staging kör $NY"
         exit 0
     fi
@@ -158,7 +242,5 @@ done
 # synas, ingen drabbas, och en återgång hade städat bort just det man
 # behöver läsa. Föregående env-fil ligger kvar som .forra för den som ändå
 # vill backa för hand.
-logga "FEL: $HALSA svarade inte inom ${VANTA}s. Staging lämnas som den är."
 docker compose "${COMPOSE_ARGS[@]}" logs --tail=60 svky || true
-notis "Staging blev inte frisk efter uppdatering. Loggen finns i journalen." alert
 exit 1

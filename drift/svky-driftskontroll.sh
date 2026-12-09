@@ -1,0 +1,125 @@
+#!/usr/bin/env bash
+# Gemensamma kontroller för staginguppdatering och promotering.
+
+commitbesked() {
+    local commit=$1 amne origin gitkatalog
+    if ! amne=$(git log -1 --format=%s "$commit" -- 2>/dev/null); then
+        # Läs vid behov ämnesraden från origin i en tillfällig Git-katalog.
+        # HEAD, referenser och index i utcheckningen lämnas orörda.
+        gitkatalog="$TMP/amnesrad.git"
+        if origin=$(git remote get-url origin 2>/dev/null) &&
+            git init -q --bare "$gitkatalog" &&
+            GIT_TERMINAL_PROMPT=0 timeout 10s git --git-dir="$gitkatalog" \
+                fetch -q --depth=1 --no-tags "$origin" "$commit" 2>/dev/null; then
+            amne=$(git --git-dir="$gitkatalog" log -1 --format=%s "$commit" -- 2>/dev/null) ||
+                amne="ämnesraden gick inte att läsa"
+        else
+            amne="ämnesraden gick inte att läsa"
+        fi
+    fi
+    printf '%s (%s)' "${commit:0:8}" "$amne"
+}
+
+driftrevision() {
+    local revision=$1 lage=$2 head
+    [[ "$revision" =~ ^[0-9a-f]{40}$ ]] || {
+        echo "Den verifierade imagen saknar en giltig OCI-revision."
+        return 1
+    }
+    head=$(git rev-parse --verify HEAD) || return 1
+    [ "$head" = "$revision" ] && return 0
+    printf 'Utcheckningen har %s. Stagingkandidaten har %s. ' \
+        "$(commitbesked "$head")" "$(commitbesked "$revision")"
+    if [ "$lage" = "promotering" ]; then
+        if git merge-base --is-ancestor "$revision" "$head" 2>/dev/null; then
+            echo "Utcheckningen ligger före staging. Uppdatera och prova staging före promotering."
+        else
+            echo "Synka utcheckningen och staging till samma commit före promotering."
+        fi
+    else
+        echo "Kör Hämta driftkod och försök sedan uppdatera staging igen."
+    fi
+    return 1
+}
+
+# Läs de faktiska filerna och jämför med Git, inklusive arbetskopian.
+# Compose kör sedan mot kopian med utcheckningen som projektkatalog.
+fast_driftfil() {
+    local revision=$1 fil=$2 kopia=$3
+    if ! git show "$revision:$fil" > "$kopia" || ! cmp -s "$fil" "$kopia"; then
+        echo "Driftfilen $fil avviker från $(commitbesked "$revision")."
+        return 1
+    fi
+}
+
+compose_appkontroll() {
+    local digest=$1 datakatalog=$2
+    shift 2
+    # Compose visar miljön inklusive hemligheter. Läs JSON via röret.
+    docker compose "$@" config --format json 2>/dev/null |
+        python3 -c '
+import json
+import sys
+
+try:
+    app = json.load(sys.stdin)["services"]["svky"]
+except (KeyError, ValueError):
+    sys.exit("Compose kunde inte läsa tjänsten svky.")
+
+digest, datakatalog = sys.argv[1:]
+if app.get("image") != digest or app.get("build"):
+    sys.exit("Effektiv Compose använder inte kandidatens digest för svky.")
+env = app.get("environment", {})
+if env.get("TJANS_PUBLICERING") != "1":
+    sys.exit("Effektiv Compose saknar TJANS_PUBLICERING=1 för svky.")
+if env.get("DATABASE_PATH", "data/links.db") not in {"data/links.db", "./data/links.db", "/app/data/links.db"}:
+    sys.exit("Effektiv Compose använder en annan databas än links.db i /app/data.")
+mounts = {m["target"]: m for m in app.get("volumes", [])}
+data = mounts.get("/app/data", {})
+status = mounts.get("/app/tjanstestatus", {})
+if data.get("type") != "bind" or data.get("source") != datakatalog or data.get("read_only"):
+    sys.exit("Effektiv Compose måste montera rätt datakatalog skrivbart i /app/data.")
+if status.get("type") != "volume" or not status.get("read_only"):
+    sys.exit("Effektiv Compose saknar en skrivskyddad statusvolym i /app/tjanstestatus.")
+' "$digest" "$datakatalog"
+}
+
+compose_apphash() {
+    local svar
+    svar=$(docker compose "$@" config --hash svky 2>/dev/null) || return 1
+    [[ "$svar" =~ ^svky[[:space:]]+([0-9a-f]{64})$ ]] || return 1
+    printf '%s\n' "${BASH_REMATCH[1]}"
+}
+
+image_revision() {
+    docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$1"
+}
+
+korande_app() {
+    local id=$1 digest=$2 image_id=$3 hash=$4
+    [ -n "$id" ] || return 1
+    [ "$(docker inspect --format '{{.State.Running}} {{.Config.Image}} {{.Image}} {{index .Config.Labels "com.docker.compose.config-hash"}}' "$id")" \
+        = "true $digest $image_id $hash" ]
+}
+
+appens_wal() {
+    docker exec "$1" sh -ec '
+        test "$TJANS_PUBLICERING" = 1 &&
+        test -f /app/data/links.db-wal && test -r /app/data/links.db-wal &&
+        test -f /app/data/links.db-shm && test -r /app/data/links.db-shm
+    '
+}
+
+observerad_version() {
+    local id lista
+    lista=$(docker ps -aq --filter "label=com.docker.compose.project=$1" \
+        --filter "label=com.docker.compose.service=svky" \
+        --filter "label=com.docker.compose.oneoff=False") || return 1
+    if [ -z "$lista" ]; then
+        echo "ingen appcontainer"
+    else
+        while IFS= read -r id; do
+            docker inspect --format '{{.Config.Image}} ({{.State.Status}})' "$id" || return 1
+        done <<< "$lista"
+    fi
+}
