@@ -3,11 +3,12 @@
 import argparse
 import fcntl
 import json
+import logging
 import os
 import re
 import stat
 import subprocess
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
@@ -83,13 +84,29 @@ def _las_register(katalog: int) -> dict:
 
 
 def _skriv_json(katalog: int, namn: str, data: dict):
+    tidigare = None
+    with suppress(FileNotFoundError):
+        tidigare = os.stat(namn, dir_fd=katalog, follow_symlinks=False)
+    if tidigare is not None and not stat.S_ISREG(tidigare.st_mode):
+        raise ValueError(f"{namn} måste vara en vanlig fil.")
+
     temp = f".{namn}.{uuid4().hex}"
-    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644, dir_fd=katalog)
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=katalog)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fil:
             json.dump(data, fil, ensure_ascii=False, indent=2)
             fil.write("\n")
             fil.flush()
+            mode = 0o644
+            if tidigare is not None:
+                mode = stat.S_IMODE(tidigare.st_mode)
+                ny = os.fstat(fd)
+                if (ny.st_uid, ny.st_gid) != (tidigare.st_uid, tidigare.st_gid):
+                    try:
+                        os.fchown(fd, tidigare.st_uid, tidigare.st_gid)
+                    except OSError as fel:
+                        logging.warning("Kunde inte bevara ägare och grupp för %s. %s", namn, fel)
+            os.fchmod(fd, mode)
             os.fsync(fil.fileno())
         os.replace(temp, namn, src_dir_fd=katalog, dst_dir_fd=katalog)
     finally:
@@ -233,21 +250,24 @@ def _andra_register(operation: str, mal_id: str, lage: dict) -> str:
 def kor_begaran(operation: str, markorer: Path, lagesfil: Path) -> int:
     tillstand = lagesfil.parent
     meddelande = {"operation": operation, "id": "", "fel": False}
-    with _oppna_katalog(tillstand) as katalog:
-        fd = os.open(
-            "tjanstemal.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600, dir_fd=katalog
-        )
-        with os.fdopen(fd, "rb") as las:
-            fcntl.flock(las, fcntl.LOCK_EX)
+    with _oppna_katalog(tillstand) as katalog, ExitStack() as resurser:
+        try:
             try:
-                mal_id, markortid = _las_markor(markorer / operation)
-                meddelande["id"] = mal_id
-                lage = _las_lage(lagesfil, markortid)
-                meddelande["besked"] = _andra_register(operation, mal_id, lage)
-            except (OSError, ValueError) as fel:
-                meddelande.update(fel=True, besked=f"Begäran gick inte att utföra. {fel}")
-            meddelande["tid"] = datetime.now(UTC).isoformat()
-            _skriv_json(katalog, RESULTAT, meddelande)
+                fd = os.open(
+                    "tjanstemal.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600, dir_fd=katalog
+                )
+                las = resurser.enter_context(os.fdopen(fd, "rb"))
+                fcntl.flock(las, fcntl.LOCK_EX)
+            except OSError as fel:
+                raise ValueError("Kunde inte låsa målregistret. Kontrollera låsfilen.") from fel
+            mal_id, markortid = _las_markor(markorer / operation)
+            meddelande["id"] = mal_id
+            lage = _las_lage(lagesfil, markortid)
+            meddelande["besked"] = _andra_register(operation, mal_id, lage)
+        except (OSError, ValueError) as fel:
+            meddelande.update(fel=True, besked=f"Begäran gick inte att utföra. {fel}")
+        meddelande["tid"] = datetime.now(UTC).isoformat()
+        _skriv_json(katalog, RESULTAT, meddelande)
     print(meddelande["besked"])
     return int(meddelande["fel"])
 

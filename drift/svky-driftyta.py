@@ -69,6 +69,7 @@ MALOPERATIONER = {
     "godkann-mal": "Godkänn tjänstemål",
     "aterkalla-mal": "Återkalla tjänstemål",
 }
+MAL_ID = re.compile(r"[a-z][a-z0-9-]{0,62}")
 
 # Äldre än så och läget kallas okänt. En frusen fil som säger "allt är bra" är
 # värre än ingen fil alls: den ser ut som ett svar.
@@ -129,7 +130,7 @@ def _malrad(data: dict, mal_id: str) -> dict:
 
 def _begar_mal(operation: str, falt: dict) -> tuple[str | None, int]:
     mal_id, *ovriga = falt.get("mal_id", [""])
-    if ovriga or not re.fullmatch(r"[a-z][a-z0-9-]{0,62}", mal_id):
+    if ovriga or not MAL_ID.fullmatch(mal_id):
         return "Begäran behöver ett giltigt mål-ID.", 400
     try:
         med_lage = LAGESFIL.stat()

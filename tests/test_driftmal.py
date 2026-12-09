@@ -4,6 +4,7 @@ import os
 import re
 import shlex
 import socket
+import stat
 import subprocess
 from copy import deepcopy
 from pathlib import Path
@@ -19,6 +20,7 @@ from app.namnkatalog import reservera_tjanstenamn
 from app.tjansterevision import Tjanstevag, spara_onskad_revision
 from drift.tjansteproxy import driftmal
 from drift.tjansteproxy.publicerare import Publicerare
+from drift.tjansteproxy.regler import MAL_ID
 
 ROT = Path(__file__).resolve().parents[1]
 ENHETER = ROT / "drift/systemd"
@@ -143,24 +145,32 @@ class Driftprov:
     def skriv_docker(self):
         self.dockerfil.write_text(json.dumps(self.docker))
 
-    def _kor(self, *argument, check=True):
+    def _kor(self, *argument, check=True, umask=-1):
         return subprocess.run(
-            argument, env=self.env, cwd=ROT, capture_output=True, text=True, timeout=30, check=check
+            argument,
+            env=self.env,
+            cwd=ROT,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=check,
+            umask=umask,
         )
 
     def samla(self):
         self._kor(str(SAMLARE))
         return json.loads(self.lage.read_text())["tjanstemal"]
 
-    def jobb(self, op):
+    def jobb(self, op, umask=-1):
         path = (ENHETER / f"svky-begaran-{op}.path").read_text()
         assert f"PathExists=/var/lib/svky/begaran/{op}" in path
         enhet = re.search(r"^Unit=(.+)$", path, re.M)[1]
         assert enhet == f"svky-begaran-tjanstemal@{op}.service"
         mall = (ENHETER / "svky-begaran-tjanstemal@.service").read_text().replace("%i", op)
         assert "User=rasmus" in mall
+        assert "UMask=0022" in mall
         kommando = re.search(r"^ExecStart=(.+)$", mall, re.M)[1]
-        resultat = self._kor(*shlex.split(kommando), check=False)
+        resultat = self._kor(*shlex.split(kommando), check=False, umask=umask)
         stada, samla = re.findall(r"^ExecStopPost=\+(.+)$", mall, re.M)
         assert stada == f"/usr/bin/rm -f /var/lib/svky/begaran/{op}"
         (self.markorer / op).unlink()
@@ -203,6 +213,31 @@ class Driftprov:
 @pytest.fixture
 def prov(tmp_path):
     return Driftprov(tmp_path)
+
+
+def test_ytan_och_publiceraren_kraver_samma_mal_id(tmp_path):
+    yta = _ladda_yta(tmp_path / "lage.json")
+    assert (yta.MAL_ID.pattern, yta.MAL_ID.flags) == (MAL_ID.pattern, MAL_ID.flags)
+
+
+@pytest.mark.parametrize(
+    "befintligt_mode, umask, vantat_mode",
+    [(0o600, 0o022, 0o600), (0o664, 0o022, 0o664), (None, 0o077, 0o644)],
+)
+def test_registret_bevarar_filrattigheter(prov, befintligt_mode, umask, vantat_mode):
+    if befintligt_mode is not None:
+        prov.register.write_text("{}\n")
+        prov.register.chmod(befintligt_mode)
+        fore = prov.register.stat()
+    prov.samla()
+    prov.begar("godkann-mal", "andra")
+    process, _ = prov.jobb("godkann-mal", umask=umask)
+    assert process.returncode == 0, process.stderr
+    efter = prov.register.stat()
+    assert stat.S_IMODE(efter.st_mode) == vantat_mode
+    if befintligt_mode is not None:
+        assert (efter.st_uid, efter.st_gid) == (fore.st_uid, fore.st_gid)
+    assert "andra" in json.loads(prov.register.read_text())
 
 
 def test_hela_kedjan_med_tva_tjanster_och_publiceraren(prov, client, monkeypatch):
@@ -279,6 +314,7 @@ def test_jobbet_delar_publicerarens_vagregler(prov):
     [
         ("markor", "Kunde inte läsa begäran som en vanlig markörfil."),
         ("register", "Kunde inte öppna mal.json som en vanlig fil."),
+        ("las", "Kunde inte låsa målregistret. Kontrollera låsfilen."),
         ("katalog", "Begäran gick inte att utföra."),
         ("stoppad", "Stagingpubliceraren kör inte."),
         ("saknas", "Kunde inte hitta stagingpubliceraren."),
@@ -303,6 +339,8 @@ def test_jobbet_avvisar_utan_att_andra_registret(prov, fall, fel):
         ersattning = prov.register.with_suffix(".sparad")
         prov.register.rename(ersattning)
         prov.register.symlink_to(ersattning)
+    elif fall == "las":
+        (prov.katalog / "tjanstemal.lock").symlink_to(prov.register)
     elif fall == "katalog":
         ersattning = prov.katalog / "lank"
         ersattning.symlink_to(prov.register.parent, target_is_directory=True)

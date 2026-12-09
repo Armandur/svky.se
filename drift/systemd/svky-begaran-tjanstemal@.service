@@ -6,6 +6,7 @@ StartLimitIntervalSec=0
 [Service]
 Type=oneshot
 User=rasmus
+UMask=0022
 WorkingDirectory=/home/rasmus/svk-short
 ExecStart=/usr/bin/python3 -m drift.tjansteproxy.driftmal %i
 TimeoutStartSec=50
