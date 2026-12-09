@@ -8,6 +8,7 @@ from fastapi.responses import RedirectResponse
 from app.csrf import get_csrf_secret, validate_csrf_token
 from app.database import get_db
 from app.deps import get_admin_or_redirect
+from app.namnkatalog import KONVERTERAD, har_reservation, konvertera_samling_till_kortlank
 from app.ownership import move_twin_rows
 from app.routes.user.links import _qr_paket, _qr_svar
 from app.swish import Swishfel, betalning_ur_rad
@@ -232,11 +233,13 @@ async def admin_disable_bundle(request: Request, bundle_id: int, csrf_token: str
         raise HTTPException(status_code=403)
     admin = get_admin_or_redirect(request)
 
-    with get_db() as db:
+    with get_db(write_lock=True) as db:
         row = db.execute("SELECT status FROM bundles WHERE id=?", (bundle_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404)
         new_status = 1 if row["status"] != 1 else 2
+        if new_status == 1 and not har_reservation(db, "bundle", bundle_id):
+            raise HTTPException(status_code=409, detail=KONVERTERAD)
         action = "admin_bundle_reactivate" if new_status == 1 else "admin_bundle_disable"
         db.execute(
             "UPDATE bundles SET status=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
@@ -319,35 +322,15 @@ async def admin_konvertera_bundle_till_lankar(
     if url_error:
         raise HTTPException(status_code=422, detail=url_error)
 
-    with get_db() as db:
+    with get_db(write_lock=True) as db:
         bundle = db.execute("SELECT * FROM bundles WHERE id=?", (bundle_id,)).fetchone()
         if not bundle:
             raise HTTPException(status_code=404)
         code = bundle["code"]
 
-        existing_active = db.execute(
-            "SELECT id FROM links WHERE code=? AND status != 3", (code,)
-        ).fetchone()
-        if existing_active:
-            raise HTTPException(
-                status_code=409, detail="En aktiv kortlänk med den koden finns redan."
-            )
-
-        old_link = db.execute("SELECT id FROM links WHERE code=? AND status=3", (code,)).fetchone()
-        if old_link:
-            db.execute(
-                "UPDATE links SET target_url=?, owner_id=?, status=1 WHERE id=?",
-                (target_url, bundle["owner_id"], old_link["id"]),
-            )
-        else:
-            db.execute(
-                "INSERT INTO links (code, target_url, owner_id, status) VALUES (?,?,?,1)",
-                (code, target_url, bundle["owner_id"]),
-            )
-        db.execute(
-            "UPDATE bundles SET status=2, updated_at=CURRENT_TIMESTAMP WHERE id=?",
-            (bundle_id,),
-        )
+        if not har_reservation(db, "bundle", bundle_id):
+            raise HTTPException(status_code=409, detail=KONVERTERAD)
+        konvertera_samling_till_kortlank(db, bundle, target_url, 2)
         db.execute(
             "INSERT INTO audit_log (action, actor_id, detail) VALUES (?,?,?)",
             (

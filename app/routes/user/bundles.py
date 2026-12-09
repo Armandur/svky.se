@@ -8,7 +8,7 @@ from fastapi.responses import JSONResponse, RedirectResponse
 
 from app.auth import COOKIE_NAME, create_session_cookie
 from app.code_generator import generate_unique_code
-from app.config import BASE_URL, RESERVED_CODES
+from app.config import BASE_URL
 from app.csrf import (
     get_csrf_secret,
     get_form_csrf_secret,
@@ -18,6 +18,14 @@ from app.csrf import (
 from app.database import get_db
 from app.deps import check_rate_limit, get_user_or_redirect
 from app.mail import MailError, skicka_bundle_overlatelse, skicka_bundle_overlatelse_avbojd
+from app.namnkatalog import (
+    KONVERTERAD,
+    NAMNET_UPPTAGET,
+    har_reservation,
+    konvertera_samling_till_kortlank,
+    normalisera_namn,
+    reservation,
+)
 from app.ownership import move_twin_rows
 from app.templating import templates
 from app.validation import (
@@ -81,7 +89,7 @@ async def skapa_samling(
     user = get_user_or_redirect(request)
 
     name = name.strip()
-    code = code.strip().lower()
+    code = normalisera_namn(code)
     theme = theme if theme in ("rich", "compact", "swish") else "rich"
     errors = {}
 
@@ -126,16 +134,17 @@ async def skapa_samling(
             status_code=422,
         )
 
-    with get_db() as db:
+    with get_db(write_lock=True) as db:
         if not code:
             code = generate_unique_code(db)
-        else:
-            if code in RESERVED_CODES:
-                errors["code"] = f"Koden '{code}' är reserverad."
-            elif db.execute("SELECT id FROM links WHERE code=?", (code,)).fetchone():
-                errors["code"] = f"Koden '{code}' är redan tagen av en kortlänk."
-            elif db.execute("SELECT id FROM bundles WHERE code=? AND status=1", (code,)).fetchone():
-                errors["code"] = f"Koden '{code}' är redan tagen av en annan samling."
+        elif agare := reservation(db, code):
+            errors["code"] = NAMNET_UPPTAGET
+            if (
+                agare["owner_type"] == "bundle"
+                and db.execute(
+                    "SELECT 1 FROM bundles WHERE id=? AND status=1", (agare["owner_id"],)
+                ).fetchone()
+            ):
                 errors["_bundle_takeover_code"] = code
 
         if errors:
@@ -348,13 +357,15 @@ async def reaktivera_samling(request: Request, bundle_id: int, csrf_token: str =
         raise HTTPException(status_code=403)
     user = get_user_or_redirect(request)
 
-    with get_db() as db:
+    with get_db(write_lock=True) as db:
         row = db.execute(
             "SELECT id, status FROM bundles WHERE id=? AND owner_id=?",
             (bundle_id, user["id"]),
         ).fetchone()
         if not row:
             raise HTTPException(status_code=404)
+        if not har_reservation(db, "bundle", bundle_id):
+            raise HTTPException(status_code=409, detail=KONVERTERAD)
         if row["status"] != 3:
             raise HTTPException(status_code=400)
         db.execute(
@@ -383,7 +394,7 @@ async def lagg_till_item(
     user = get_user_or_redirect(request)
 
     url = url.strip()
-    shortcode = shortcode.strip().lower()
+    shortcode = normalisera_namn(shortcode)
     own_link_code = own_link_code.strip().lower()
     sec_id = int(section_id) if section_id.strip().isdigit() else None
 
@@ -432,8 +443,6 @@ async def lagg_till_item(
         code_error = validate_code(shortcode)
         if code_error:
             return RedirectResponse(url=f"{base}?item_error=invalid_code", status_code=303)
-        if shortcode in RESERVED_CODES:
-            return RedirectResponse(url=f"{base}?item_error=reserved_code", status_code=303)
         url_error = validate_target_url(url, allow_external=bool(user["allow_external_urls"]))
         if url_error:
             return RedirectResponse(url=f"{base}?item_error=invalid_url", status_code=303)
@@ -441,16 +450,11 @@ async def lagg_till_item(
         if not url.startswith("https://"):
             return RedirectResponse(url=f"{base}?item_error=invalid_url", status_code=303)
 
-    with get_db() as db:
+    with get_db(write_lock=True) as db:
         _get_own_bundle(db, bundle_id, user["id"])
 
         if shortcode:
-            conflict = db.execute(
-                "SELECT 1 FROM links WHERE code=? AND status != 3 "
-                "UNION SELECT 1 FROM bundles WHERE code=? AND status != 3",
-                (shortcode, shortcode),
-            ).fetchone()
-            if conflict:
+            if reservation(db, shortcode):
                 return RedirectResponse(
                     url=f"{base}?item_error=code_taken&ecode={urllib.parse.quote(shortcode)}",
                     status_code=303,
@@ -973,34 +977,21 @@ async def konvertera_samling_till_lankar(
     if url_error:
         raise HTTPException(status_code=422, detail=url_error)
 
-    with get_db() as db:
+    with get_db(write_lock=True) as db:
         bundle = _get_own_bundle(db, bundle_id, user["id"])
-        code = bundle["code"]
-
-        existing_link = db.execute(
-            "SELECT id FROM links WHERE code=? AND status != 3", (code,)
-        ).fetchone()
-        if existing_link:
-            raise HTTPException(status_code=409, detail="En kortlänk med den koden finns redan.")
-
-        # The original link (status=3) may still exist - reactivate it if so,
-        # otherwise insert a new one.
-        old_link = db.execute("SELECT id FROM links WHERE code=? AND status=3", (code,)).fetchone()
-        if old_link:
-            db.execute(
-                "UPDATE links SET target_url=?, owner_id=?, status=1 WHERE id=?",
-                (target_url, user["id"], old_link["id"]),
+        if not har_reservation(db, "bundle", bundle_id):
+            raise HTTPException(status_code=409, detail=KONVERTERAD)
+        if bundle["status"] == 2:
+            return templates.TemplateResponse(
+                "error.html",
+                {
+                    "request": request,
+                    "user": user,
+                    "message": "En administratör avaktiverade samlingen. Kontakta en administratör.",
+                },
+                status_code=403,
             )
-        else:
-            db.execute(
-                """INSERT INTO links (code, target_url, owner_id, status)
-                   VALUES (?,?,?,1)""",
-                (code, target_url, user["id"]),
-            )
-        db.execute(
-            "UPDATE bundles SET status=3, updated_at=CURRENT_TIMESTAMP WHERE id=?",
-            (bundle_id,),
-        )
+        konvertera_samling_till_kortlank(db, bundle, target_url, 3)
 
     return RedirectResponse(url="/mina-lankar", status_code=303)
 

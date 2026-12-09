@@ -18,6 +18,7 @@ from app.csrf import get_csrf_secret, validate_csrf_token
 from app.database import get_db
 from app.deps import get_admin_or_redirect
 from app.mail import MailError, skicka_overlatelse_avslagen, skicka_overlatelse_godkand
+from app.namnkatalog import KONVERTERAD, har_reservation
 from app.templating import templates
 
 from .helpers import pending_takeover_count
@@ -410,7 +411,7 @@ def _handle_bundle_takeover_action(req_id: int, action: str, now: str) -> tuple[
 
 def _handle_link_takeover_action(req_id: int, action: str, now: str) -> tuple[str, str]:
     """Utför DB-ändringarna för en länk-överlåtelse. Returnerar (code, email)."""
-    with get_db() as db:
+    with get_db(write_lock=True) as db:
         row = db.execute(
             """SELECT tr.id, tr.status, tr.requester_email, tr.link_id, l.code
                FROM takeover_requests tr JOIN links l ON tr.link_id=l.id
@@ -427,6 +428,8 @@ def _handle_link_takeover_action(req_id: int, action: str, now: str) -> tuple[st
             )
 
         if action == "approve":
+            if not har_reservation(db, "link", row["link_id"]):
+                raise HTTPException(status_code=409, detail=KONVERTERAD)
             db.execute("INSERT OR IGNORE INTO users (email) VALUES (?)", (row["requester_email"],))
             new_user = db.execute(
                 "SELECT id FROM users WHERE email=?", (row["requester_email"],)

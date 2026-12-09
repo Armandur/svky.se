@@ -19,6 +19,13 @@ from app.mail import (
     MailError,
     skicka_verifieringsmail,
 )
+from app.namnkatalog import (
+    KONVERTERAD,
+    NAMNET_UPPTAGET,
+    har_reservation,
+    normalisera_namn,
+    reservation,
+)
 from app.templating import templates
 from app.validation import (
     MAX_TEXT_LENGTH,
@@ -112,7 +119,7 @@ async def resend_verification(
 
 @router.get("/request/check-code")
 async def check_code(code: str = ""):
-    code = code.strip().lower()
+    code = normalisera_namn(code)
     from fastapi.responses import JSONResponse
 
     if not code:
@@ -121,12 +128,11 @@ async def check_code(code: str = ""):
     if error:
         return JSONResponse({"status": "invalid", "message": error})
     with get_db() as db:
-        existing_link = db.execute("SELECT id FROM links WHERE code=?", (code,)).fetchone()
-        existing_bundle = db.execute(
-            "SELECT id FROM bundles WHERE code=? AND status=1", (code,)
-        ).fetchone()
-    if existing_link or existing_bundle:
-        return JSONResponse({"status": "taken"})
+        if agare := reservation(db, code):
+            svar = {"status": "taken"}
+            if vag := _overlatelsevag(db, agare, code):
+                svar["takeover_url"] = vag
+            return JSONResponse(svar)
     return JSONResponse({"status": "available"})
 
 
@@ -153,6 +159,43 @@ async def bestall_form(request: Request):
     if ny_cookie:
         set_anon_csrf_cookie(response, ny_cookie)
     return response
+
+
+def _overlatelsevag(db, agare, code: str) -> str | None:
+    if (
+        agare["owner_type"] == "link"
+        and db.execute(
+            "SELECT 1 FROM links WHERE id=? AND code=? AND status IN (0,1)",
+            (agare["owner_id"], code),
+        ).fetchone()
+    ):
+        return f"/request/takeover?code={code}"
+    if (
+        agare["owner_type"] == "bundle"
+        and db.execute(
+            "SELECT 1 FROM bundles WHERE id=? AND code=? AND status=1", (agare["owner_id"], code)
+        ).fetchone()
+    ):
+        return f"/request/bundle-takeover?code={code}"
+    return None
+
+
+def _kodkrock(db, request, user, code, target_url, note, email=""):
+    agare = reservation(db, code)
+    if agare is None:
+        return None
+
+    return templates.TemplateResponse(
+        "bestall.html",
+        {
+            "request": request,
+            "user": user,
+            "errors": {"code": NAMNET_UPPTAGET},
+            "values": {"target_url": target_url, "code": code, "note": note, "email": email},
+            "takeover_url": _overlatelsevag(db, agare, code),
+        },
+        status_code=422,
+    )
 
 
 @router.post("/bestall")
@@ -195,7 +238,7 @@ async def bestall_post(
         if note_error:
             errors["note"] = note_error
 
-        code = code.strip().lower()
+        code = normalisera_namn(code)
         if code:
             code_error = validate_code(code)
             if code_error:
@@ -213,7 +256,7 @@ async def bestall_post(
                 status_code=422,
             )
 
-        with get_db() as db:
+        with get_db(write_lock=True) as db:
             if not check_rate_limit(db, ip, "request"):
                 return templates.TemplateResponse(
                     "bestall.html",
@@ -228,39 +271,8 @@ async def bestall_post(
 
             if not code:
                 code = generate_unique_code(db)
-            else:
-                existing_link = db.execute("SELECT id FROM links WHERE code=?", (code,)).fetchone()
-                existing_bundle = db.execute(
-                    "SELECT id FROM bundles WHERE code=? AND status=1", (code,)
-                ).fetchone()
-                if existing_link:
-                    return templates.TemplateResponse(
-                        "bestall.html",
-                        {
-                            "request": request,
-                            "user": current_user,
-                            "errors": {
-                                "code": f"Koden '{code}' är redan tagen. Välj en annan eller begär att få ta över den."
-                            },
-                            "values": {"target_url": target_url, "code": code, "note": note},
-                            "takeover_code": code,
-                        },
-                        status_code=422,
-                    )
-                elif existing_bundle:
-                    return templates.TemplateResponse(
-                        "bestall.html",
-                        {
-                            "request": request,
-                            "user": current_user,
-                            "errors": {
-                                "code": f"Koden '{code}' används för en samling. Välj en annan kod eller begär att få ta över den."
-                            },
-                            "values": {"target_url": target_url, "code": code, "note": note},
-                            "bundle_takeover_code": code,
-                        },
-                        status_code=422,
-                    )
+            elif svar := _kodkrock(db, request, current_user, code, target_url, note):
+                return svar
 
             db.execute(
                 "INSERT INTO links (code, target_url, owner_id, status, note) VALUES (?,?,?,?,?)",
@@ -290,7 +302,7 @@ async def bestall_post(
     if note_error:
         errors["note"] = note_error
 
-    code = code.strip().lower()
+    code = normalisera_namn(code)
     if code:
         code_error = validate_code(code)
         if code_error:
@@ -308,7 +320,7 @@ async def bestall_post(
             status_code=422,
         )
 
-    with get_db() as db:
+    with get_db(write_lock=True) as db:
         if not check_rate_limit(db, ip, "request"):
             return templates.TemplateResponse(
                 "bestall.html",
@@ -332,56 +344,13 @@ async def bestall_post(
 
         if not code:
             code = generate_unique_code(db)
-        else:
-            existing_link = db.execute("SELECT id FROM links WHERE code=?", (code,)).fetchone()
-            existing_bundle = db.execute(
-                "SELECT id FROM bundles WHERE code=? AND status=1", (code,)
-            ).fetchone()
-            if existing_link:
-                return templates.TemplateResponse(
-                    "bestall.html",
-                    {
-                        "request": request,
-                        "user": None,
-                        "errors": {
-                            "code": f"Koden '{code}' är redan tagen. Välj en annan eller begär att få ta över den."
-                        },
-                        "values": {
-                            "email": email,
-                            "target_url": target_url,
-                            "code": code,
-                            "note": note,
-                        },
-                        "takeover_code": code,
-                    },
-                    status_code=422,
-                )
-            elif existing_bundle:
-                return templates.TemplateResponse(
-                    "bestall.html",
-                    {
-                        "request": request,
-                        "user": None,
-                        "errors": {
-                            "code": f"Koden '{code}' används för en samling. Välj en annan kod eller begär att få ta över den."
-                        },
-                        "values": {
-                            "email": email,
-                            "target_url": target_url,
-                            "code": code,
-                            "note": note,
-                        },
-                        "bundle_takeover_code": code,
-                    },
-                    status_code=422,
-                )
+        elif svar := _kodkrock(db, request, None, code, target_url, note, email):
+            return svar
 
-        db.execute(
+        link_id = db.execute(
             "INSERT INTO links (code, target_url, owner_id, status, note) VALUES (?,?,?,?,?)",
             (code, target_url, user_id, LinkStatus.PENDING, note or None),
-        )
-        link_row = db.execute("SELECT id FROM links WHERE code=?", (code,)).fetchone()
-        link_id = link_row["id"]
+        ).lastrowid
 
         token = secrets.token_hex(32)
         expires_at = datetime.now(UTC).replace(tzinfo=None) + timedelta(hours=24)
@@ -462,7 +431,7 @@ async def verify_submit(request: Request, token: str, csrf_token: str = Form(...
     if not validate_csrf_token(csrf_token, get_csrf_secret(request)):
         raise HTTPException(status_code=403)
 
-    with get_db() as db:
+    with get_db(write_lock=True) as db:
         row = db.execute(
             """SELECT t.id, t.user_id, t.link_id, t.expires_at, t.used_at,
                       l.code, l.target_url
@@ -493,6 +462,8 @@ async def verify_submit(request: Request, token: str, csrf_token: str = Form(...
                 status_code=400,
             )
 
+        if not har_reservation(db, "link", row["link_id"]):
+            raise HTTPException(status_code=409, detail=KONVERTERAD)
         db.execute("UPDATE links SET status=? WHERE id=?", (LinkStatus.ACTIVE, row["link_id"]))
         db.execute(
             "UPDATE tokens SET used_at=? WHERE id=?",

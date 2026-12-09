@@ -237,12 +237,25 @@
         </button>
       </div>
     </div>
-    {% else %}
+    {% elif bundle.status == 3 %}
     <form method="post" action="/mina-samlingar/{{ bundle.id }}/reactivate">
       <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
       <button type="submit" class="btn btn-primary btn-sm">Aktivera samlingen igen</button>
     </form>
     <span class="sw-hjalp">Samlingen är avaktiverad. Sidan svarar inte.</span>
+    <details>
+      <summary>Gör om till kortlänk</summary>
+      <form method="post" action="/mina-samlingar/{{ bundle.id }}/konvertera-till-lankar">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <div class="form-group">
+          <label for="konvertera-mal">Adressen som kortlänken ska leda till</label>
+          <input type="url" id="konvertera-mal" name="target_url" required>
+        </div>
+        <button type="submit" class="btn btn-primary btn-sm">Konvertera till kortlänk</button>
+      </form>
+    </details>
+    {% elif bundle.status == 2 %}
+    <span class="sw-hjalp">En administratör avaktiverade samlingen. Kontakta en administratör.</span>
     {% endif %}
   </div>
 </details>

@@ -7,6 +7,8 @@ grind.
 """
 
 import os
+import shutil
+import sqlite3
 import stat
 import subprocess
 from pathlib import Path
@@ -54,7 +56,8 @@ esac
     _attrapp(bin_ / "sqlite3", '''
 case "$*" in
   *integrity_check*) echo ok ;;
-  *"WHERE code IN"*)
+  *sqlite_schema*) echo 0 ;;
+  *"FROM links WHERE lower(trim(code"*)
      # Krockarna, en rad per träff. Exitkoden separat: tom utdata från en
      # FALLERAD fråga får aldrig läsas som "inga krockar".
      cat "$SVKY_ARBETSKATALOG/krockar.txt" 2>/dev/null || true
@@ -105,7 +108,7 @@ def test_olasbar_backup_stoppar_bytet(arbetsyta):
     """En backup som inte går att läsa är ingen backup. Kontrollen sker före
     bytet, så ingenting ska ha ändrats när den faller."""
     _attrapp(arbetsyta / "bin/sqlite3",
-             'case "$*" in *integrity_check*) echo "malformed" ;; esac')
+             'case "$*" in *sqlite_schema*) echo 0 ;; *integrity_check*) echo "malformed" ;; esac')
 
     r = _kor(arbetsyta, "--ja")
 
@@ -225,6 +228,31 @@ def test_krocken_syns_redan_i_torrkorningen(arbetsyta):
     assert "Torrkörning" not in r.stdout
 
 
+def test_tjansteutkast_stoppar_ny_appvag(arbetsyta):
+    # Utan uppslag i katalogen ger torrkörningen exitkod 0.
+    # Använd SQLite på riktigt så provet mäter frågan skriptet bygger.
+    from app.namnkatalog import installera_namnkatalog, reservera_tjanstenamn
+
+    sqlite = shutil.which("sqlite3")
+    assert sqlite
+    (arbetsyta / "bin/sqlite3").unlink()
+    with sqlite3.connect(arbetsyta / "data/links.db") as db:
+        for tabell in ("links", "bundles"):
+            db.execute(f"CREATE TABLE {tabell} (id INTEGER, code TEXT, status INTEGER, owner_id INTEGER)")
+        installera_namnkatalog(db)
+        reservera_tjanstenamn(db, 28, "Ny-tjanst")
+    (arbetsyta / "koder.txt").write_text('["ny-tjanst"]')
+
+    r = _kor(arbetsyta)
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "tjänst: ny-tjanst (post 28)" in r.stderr
+    assert "Torrkörning" not in r.stdout
+
+    (arbetsyta / "koder.txt").write_text('["ny-tjanst-annat"]')
+    r = _kor(arbetsyta)
+    assert r.returncode == 0, r.stdout + r.stderr
+
+
 def test_frageuttag_som_faller_stoppar_ocksa(arbetsyta):
     """En kontroll som faller får aldrig läsas som ett godkänt svar.
 
@@ -270,7 +298,7 @@ def test_bada_tabellerna_fragas():
     någon tryckt som slutar fungera."""
     assert "rad('links')" in KOD
     assert "rad('bundles')" in KOD
-    assert "FROM {tabell} WHERE code IN" in KOD
+    assert "FROM {tabell} WHERE lower(trim(code" in KOD
 
 
 def test_databasen_lases_pa_varden_inte_i_containern():
@@ -278,7 +306,7 @@ def test_databasen_lases_pa_varden_inte_i_containern():
     SQLite behöver skapa en -shm-fil bredvid en WAL-databas även för att
     läsa. Felet såg ut som saknad läsrätt."""
     assert "-v " not in KOD[KOD.index("2b."):KOD.index("Reserverade:")]
-    assert "sqlite3 -separator" in KOD
+    assert "sqlite3 -readonly -separator" in KOD
 
 
 def test_bara_stdout_fangas_fran_imagen():
