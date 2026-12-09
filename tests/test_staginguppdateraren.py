@@ -5,6 +5,7 @@ för de två skript det anropar. Det som mäts är beslutet - deploya eller
 avstå - inte docker, som aldrig nås eftersom besluten faller före.
 """
 
+import fcntl
 import os
 import stat
 import subprocess
@@ -41,6 +42,7 @@ def _kor(arbetsyta: Path, **extra_miljo: str) -> subprocess.CompletedProcess:
         **os.environ,
         "SVKY_ARBETSKATALOG": str(arbetsyta),
         "SVKY_STAGING_VANTA": "1",
+        "SVKY_STAGING_LASFIL": str(arbetsyta / "staging.las"),
         "SVKY_STAGING_OSIGNERAD_FIL": str(arbetsyta / "osignerad-sedan"),
         "NTFY_URL": "",
         "NTFY_TOKEN": "",
@@ -221,9 +223,20 @@ def test_vantloopen_ar_tyst():
             assert "-fsS" not in rad, f"väntloopen skriver ut varje försök: {rad}"
 
 
-def test_ett_jobb_at_gangen():
+def test_ett_jobb_at_gangen(arbetsyta):
     """Timern kan fyra medan föregående körning väntar på health."""
-    assert "flock" in SKRIPT.read_text()
+    _attrapp(arbetsyta / "drift/svky-digest.sh", GAMMAL)
+
+    with (arbetsyta / "staging.las").open("w") as lasfil:
+        fcntl.flock(lasfil, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        upptaget = _kor(arbetsyta)
+
+    assert upptaget.returncode == 0
+    assert "En körning pågår redan" in upptaget.stdout
+
+    ledigt = _kor(arbetsyta)
+    assert ledigt.returncode == 0
+    assert ledigt.stdout == ""
 
 
 def test_timern_och_enheten_finns():

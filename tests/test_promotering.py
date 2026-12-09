@@ -68,6 +68,8 @@ case "$*" in
      echo $((n + 1)) > "$SVKY_ARBETSKATALOG/schemaraknare" ;;
 esac''')
     _attrapp(bin_ / "curl", "exit 1")  # hälsan svarar aldrig
+    # Kör alla hälsokontroller utan att vänta mellan försöken.
+    _attrapp(bin_ / "sleep", "exit 0")
     return tmp_path
 
 
@@ -76,6 +78,7 @@ def _kor(arbetsyta: Path, *args) -> subprocess.CompletedProcess:
         **os.environ,
         "PATH": f"{arbetsyta / 'bin'}:{os.environ['PATH']}",
         "SVKY_ARBETSKATALOG": str(arbetsyta),
+        "SVKY_STEGKATALOG": os.devnull,
         "SVKY_PROD_VANTA": "1",
     }
     return subprocess.run(
