@@ -58,15 +58,15 @@ Planera ett kort avbrott i steg 6 när Compose återskapar Caddy. Det steget på
    docker exec "$caddy_id" caddy version | tee "$reserv/caddy-version"
    read -r caddyversion _ < "$reserv/caddy-version" &&
        [[ "$caddyversion" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] &&
-       test "$(printf '%s\n' v2.11.4 "$caddyversion" | sort -V | tail -n 1)" = v2.11.4 ||
-       stopp 'Körande Caddy är nyare än 2.11.4 eller saknar giltigt versionsbesked.'
+       test "$(printf '%s\n' v2.11.9 "$caddyversion" | sort -V | tail -n 1)" = v2.11.9 ||
+       stopp 'Körande Caddy är nyare än 2.11.9 eller saknar giltigt versionsbesked.'
    sqlite3 -readonly data/links.db 'SELECT version FROM schema_version ORDER BY version' | tee "$reserv/schema-fore"
    test -s "$reserv/schema-fore" || stopp 'Schemalistan är tom.'
    stat -c '%u:%g' data/links.db > "$reserv/db-agare"
    ```
 
    Kräv `true svk-short` för båda containrarna. En tom schemalista, feldigest eller avvikande image-ID stoppar bytet.
-   Stoppa om Caddy är nyare än `2.11.4`, eller om du saknar ett tydligt versionsbesked.
+   Stoppa om Caddy är nyare än `2.11.9`, eller om du saknar ett tydligt versionsbesked.
    Behåll båda lokala image-ID:n under hela arbetet. Caddys två volymer innehåller bland annat certifikat och konton.
 
 3. Ange en känd kortkod, dess förväntade Location och en aktiv samlingskod. Använd inga adresser som innehåller hemligheter.
@@ -321,7 +321,7 @@ systemctl is-active svky-staging-uppdatera.timer
 
    ```bash
    printf 'Reservkatalog: %s\n' "$reserv"
-   ny_caddy=caddy:2.11.4-alpine@sha256:6aeddd44c3078b0f9a35206472a11420648a79c184603ef95957d0a20044cb2b
+   ny_caddy=caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
    caddy_forprov=0
    test -n "$caddy_id" && test "$("${prod[@]}" ps -q caddy)" = "$caddy_id" &&
        test -n "$kandidat" && test -n "$app_id" && test "$("${prod[@]}" ps -q svky)" = "$app_id" &&
@@ -370,7 +370,7 @@ systemctl is-active svky-staging-uppdatera.timer
        test -n "$ny_caddy_id" && test "$ny_caddy_id" != "$caddy_id" &&
        test "$("${prod[@]}" ps -q svky)" = "$app_id" &&
        (docker inspect -f '{{.Config.Image}}' "$ny_caddy_id" | grep -xF "$ny_caddy") &&
-       ("${prod[@]}" exec -T caddy caddy version | grep -E '^v2\.11\.4 ') &&
+       ("${prod[@]}" exec -T caddy caddy version | grep -E '^v2\.11\.9 ') &&
        ("${prod[@]}" exec -T caddy sh -ec 'test -S /run/svky-caddy/admin.sock && stat -c "%a %u:%g" /run/svky-caddy/admin.sock' | grep -xF '600 0:0') &&
        (docker inspect -f '{{range .Mounts}}{{println .Destination .Type .Name}}{{end}}' "$ny_caddy_id" |
            grep -xE '/(data|config) volume svk-short_caddy_(data|config)' | sort |
@@ -378,7 +378,7 @@ systemctl is-active svky-staging-uppdatera.timer
        stopp 'Caddy-bytet nådde inte klart. Kontrollera sista kommandot och körande container.'
    ```
 
-   Kräv Caddy `v2.11.4`, tom volymdiff och en ny Caddy-container. En felaktig volymdiff betyder att du ska backa.
+   Kräv Caddy `v2.11.9`, tom volymdiff och en ny Caddy-container. En felaktig volymdiff betyder att du ska backa.
 
 3. Kontrollera HTTPS med vanlig certifikatverifiering för båda värdarna. Ett certifikatfel eller fel status betyder att du ska backa.
    Kräv `200` från hälsa, `301` med bevarad sökväg och frågesträng från www samt kortlänkens `302` och Location.
@@ -506,10 +506,13 @@ Provet använde separata Compose-projekt för appmiljöerna, egna volymer och en
 | Driftkod före byte | `311f86a64fe67f06fa26c196f969781ad5a34ede` |
 | Äldre app | `7f321cd4625a158d1fd265ecd03149e8fe7d6631` och `sha256:95e9ea2d04e2f8b16f6cbc6d96a52793b5852d2ab1bfb94fe80f369666bda5ec` |
 | Kandidat och ny driftkod | `bd7c417742366a0ceef56bf26c8da34cc0f3526b` och `sha256:c96ec861075d57247a68c51926578221db99d8b4cc1fde6e002017b94ab1870e` |
-| Caddy | Från 2.10.2 till 2.11.4 med samma lagringsvolymer |
+| Caddy | Från `caddy:2.11.9-alpine` till digestlåst 2.11.9 och tillbaka med samma lagringsvolymer |
+| Verktyg vid Caddy-provet | Compose 5.8.1 och jq 1.7 |
 
 Provet körde promotion mot ett lokalt register. Steg 2 och 3 visar hur du läser motsvarande produktionsvärden.
 
 I steg 3 och 4 ersatte provet Cosign med en lokal provdubbel. Gör signaturkontrollen mot registret på servern.
-I steg 6 verifierade provet TLS med en lokal rot. Kontrollera de riktiga certifikaten vid bytet.
+I steg 6 verifierade provet TLS med en lokal rot. Samma certifikat låg kvar efter bytet och backningen.
+Kontrollera de riktiga certifikaten vid bytet.
+
 Tailscale och systemd-jobben på servern återstår. Provet installerade driftfiler i en tillfällig katalog och loggade systemctl-anropen.
