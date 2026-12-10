@@ -14,6 +14,10 @@ from drift.tjansteproxy.regler import bygg_config, tolka_malregister
 pytestmark = composeprov.pytestmark
 staging = composeprov.stack
 
+_CADDY_IMAGE = (
+    "caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0"
+)
+
 _COMPOSE = """
 services:
   svky:
@@ -242,8 +246,13 @@ def test_prod_publicerar_utan_att_andra_tls_kortlankar_eller_staging(prod, stagi
     grans = prod.compose("exec", "-T", "caddy", "printenv", "XDG_DATA_HOME", "XDG_CONFIG_HOME")
     assert grans.stdout.splitlines() == ["/data", "/config"]
     version = prod.compose("exec", "-T", "caddy", "caddy", "version").stdout
-    assert version.startswith("v2.11.4 ")
+    assert version.startswith("v2.11.9 ")
     assert prod.compose("exec", "-T", "publicerare", "caddy", "version").stdout == version
+    for tjanst in ("caddy-tjanster", "publicerare"):
+        assert staging.compose("exec", "-T", tjanst, "caddy", "version").stdout == version
+    for stack, tjanst in ((prod, "caddy"), (staging, "caddy-tjanster")):
+        config = json.loads(stack.compose("config", "--format", "json").stdout)
+        assert config["services"][tjanst]["image"] == _CADDY_IMAGE
     tom = _vanta(prod.status, lambda s: s["tillampad_revision"] == 0)
     assert tom["fel"] == []
     assert tom["aktiva_vagar"] == []

@@ -14,7 +14,7 @@ Stagingens apphälsa och Mailpit behåller sina befintliga loopbackportar.
 Följ [produktionskörlistan](produktionsbyte.md) när du inför tjänstevägar och Bibelord.
 Den beskriver Caddys avbrott, återanvändning av certifikatvolymerna och hur du backar bytet.
 
-Produktions-Caddy och publiceraren läser samma `Caddyfile` och använder Caddy 2.11.4 med samma digest.
+Produktions-Caddy och publiceraren läser samma `Caddyfile` och använder Caddy 2.11.9 med samma digest.
 De är de enda containrarna som delar admin-socketen. Socketen har rättighet `0600`.
 Produktionspubliceraren läser `./data` via en skrivskyddad montering. Appen håller SQLite WAL-filerna öppna.
 Publiceraren läser mål från `${SVKY_PROD_TARGETS_DIR:-./tjanstemal}/mal.json`.
@@ -42,6 +42,16 @@ Publiceraren använder `https://svky.se` i tjänsternas CSP.
 Drift kan peka Tailscale Serve på appens tidigare loopbackport för att återgå till kortlänksappen.
 Publiceraren och Caddy delar en Unix-socket. Appen läser statusvolymen med skrivskydd och saknar åtkomst till socketen och målnätet.
 Stagingappen håller en SQLite-anslutning öppen så att publiceraren kan läsa databasen via sin skrivskyddade volym.
+
+Staginguppdateraren uppdaterar bara apptjänsten `svky`. Drift uppdaterar Caddy och publiceraren manuellt efter klartecken och installation av driftkoden.
+Hämta den låsta Caddy-imagen och bygg om publiceraren i samma Compose-projekt. Kommandona förutsätter att stagingappen kör.
+
+```sh
+docker compose -p svky-staging -f docker-compose.staging.yml --env-file .env.staging \
+  --profile tjansteproxy pull caddy-tjanster
+docker compose -p svky-staging -f docker-compose.staging.yml --env-file .env.staging \
+  --profile tjansteproxy up -d --no-deps --build caddy-tjanster publicerare
+```
 
 Staging-Caddy skickar anslutningens adress till appen för rate limiting. Med Tailscale Serve kan flera besökare därför dela gräns.
 
