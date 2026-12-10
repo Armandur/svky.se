@@ -77,15 +77,27 @@ MAL_ID = re.compile(r"[a-z][a-z0-9-]{0,62}")
 # Äldre än så och läget kallas okänt. En frusen fil som säger "allt är bra" är
 # värre än ingen fil alls: den ser ut som ett svar.
 MAX_ALDER_S = 300
+SVENSK_TIDSZON = ZoneInfo("Europe/Stockholm")
+
+
+def _las_tid(varde) -> datetime | None:
+    if not isinstance(varde, str):
+        return None
+    # systemd lägger till veckodag och UTC kring datumet.
+    if systemdtid := re.fullmatch(r"\S+ (\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) UTC", varde):
+        varde = systemdtid[1] + "+00:00"
+    try:
+        tid = datetime.fromisoformat(varde)
+    except ValueError:
+        return None
+    return tid if tid.tzinfo is not None else None
 
 
 def _alder(hamtad: str | None) -> float | None:
-    if not hamtad:
+    tid = _las_tid(hamtad)
+    if tid is None:
         return None
-    try:
-        return (datetime.now(UTC) - datetime.fromisoformat(hamtad)).total_seconds()
-    except ValueError:
-        return None
+    return (datetime.now(UTC) - tid).total_seconds()
 
 
 def las_lage() -> tuple[dict, str | None]:
@@ -249,9 +261,11 @@ def _forloppslista(rad: dict) -> str:
         punkter.append(f'<li class="steg-{klass}">{tecken} {esc(namn)}</li>')
 
     rubrik = f"Steg {len(klara)} av {len(alla)}"
+    if rad.get("uppdaterad"):
+        rubrik += f' · uppdaterat {_tid(rad["uppdaterad"])}'
     fel = rad.get("fel")
     felrad = f'<p class="stegfel">{esc(fel)}</p>' if fel else ""
-    return (f'<div class="forlopp"><p class="stegrubrik">{esc(rubrik)}</p>'
+    return (f'<div class="forlopp"><p class="stegrubrik">{rubrik}</p>'
             f'<ol class="steglista">{"".join(punkter)}</ol>{felrad}</div>')
 
 
@@ -329,10 +343,6 @@ _ORDBOK = {
     "queued": "i kö",
 }
 
-_VECKODAGAR = {"Mon": "mån", "Tue": "tis", "Wed": "ons", "Thu": "tors",
-               "Fri": "fre", "Sat": "lör", "Sun": "sön"}
-
-
 def _sv(x) -> str:
     """Råvärdet på svenska, eller råvärdet självt om ordet är okänt.
 
@@ -347,17 +357,14 @@ def _sv(x) -> str:
 
 
 def _tid(x) -> str:
-    """systemds tidsstämpel med veckodagen på svenska.
-
-    Formatet är "Mon 2026-09-07 20:54:23 UTC". Bara veckodagen är ett ord,
-    resten är siffror - och den enda engelskan på raden.
-    """
-    if not x:
-        return '<span class="saknas">okänt</span>'
-    delar = str(x).split(" ", 1)
-    if len(delar) == 2 and delar[0] in _VECKODAGAR:
-        return esc(f"{_VECKODAGAR[delar[0]]} {delar[1]}")
-    return esc(x)
+    """Visar en tidsstämpel i svensk lokaltid eller återger råvärdet."""
+    tid = _las_tid(x)
+    if tid is None:
+        return _v(x)
+    try:
+        return f"{tid.astimezone(SVENSK_TIDSZON):%Y-%m-%d %H:%M:%S} svensk tid"
+    except OverflowError:
+        return _v(x)
 
 
 def _driftkort(drift: dict) -> str:
@@ -441,8 +448,7 @@ def _digestuppgifter(data: dict) -> str:
             f'<dd><a href="{esc(main["commitlank"])}"><code>{esc(main["revision"])}</code></a></dd>'
         )
     if main.get("hamtad"):
-        tid = datetime.fromisoformat(main["hamtad"]).astimezone(ZoneInfo("Europe/Stockholm"))
-        lista += f'<dt>Kontroll av GHCR</dt><dd>{tid:%Y-%m-%d %H:%M} svensk tid</dd>'
+        lista += f'<dt>Kontroll av GHCR</dt><dd>{_tid(main["hamtad"])}</dd>'
     besked = data.get("fel") or main.get("fel")
     information = f'<p class="saknas">{esc(besked)}</p>' if besked else ""
 
@@ -679,7 +685,7 @@ def fragment(besked: str = "", beskedklass: str = "") -> str:
         ci_rad = (f'<p>Senaste bygget på main: '
                   f'<a href="{esc(ci.get("url", "#"))}">'
                   f'<span class="pill {kl}">{_sv(ci.get("utfall"))}</span></a> '
-                  f'<code>{_v(ci.get("sha"))}</code> {_v(ci.get("tid"))}</p>')
+                  f'<code>{_v(ci.get("sha"))}</code> {_tid(ci.get("tid"))}</p>')
     else:
         ci_rad = ('<p class="varning">CI-läget kunde inte hämtas. Det är INTE '
                   'samma sak som att bygget är grönt - ett bygge som faller '
@@ -809,7 +815,7 @@ def fragment(besked: str = "", beskedklass: str = "") -> str:
 </section>
 </div>
 </div>
-<p class="hamtad">Läget hämtat {_v(lage.get('hamtad'))}.</p>
+<p class="hamtad">Läget hämtat {_tid(lage.get('hamtad'))}.</p>
 <span id="tillstand" hidden
       data-vantande="{' '.join(sorted(kvar))}"
       data-korande="{' '.join(sorted(igang))}"
@@ -1086,6 +1092,15 @@ function foljUppJobb() {
   slutaArbeta();
 }
 
+const svenskLokaltid = new Intl.DateTimeFormat('sv-SE', {
+  timeZone: 'Europe/Stockholm', year: 'numeric', month: '2-digit', day: '2-digit',
+  hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
+});
+
+function formateraTid(datum) {
+  return svenskLokaltid.format(datum) + ' svensk tid';
+}
+
 async function hamta(besked) {
   try {
     const svar = await fetch('/fragment' + (besked ? '?besked=' + encodeURIComponent(besked) : ''),
@@ -1096,7 +1111,7 @@ async function hamta(besked) {
     missar = 0;
     applicera();
     if (jobb) foljUppJobb();
-    else sattStatus('Uppdaterad ' + new Date().toLocaleTimeString('sv-SE') + '.');
+    else sattStatus('Uppdaterad ' + formateraTid(new Date()) + '.');
   } catch (e) {
     missar++;
     innehall.classList.add('gammalt');
@@ -1218,8 +1233,11 @@ document.addEventListener('click', async (e) => {
             if (s === r.pagaende) return '  [>] ' + s;
             return '  [ ] ' + s;
           }).join('\n');
+          const tid = /(?:Z|[+-]\d{2}:\d{2})$/.test(r.uppdaterad)
+            ? Date.parse(r.uppdaterad) : NaN;
+          const uppdaterad = Number.isFinite(tid) ? formateraTid(tid) : r.uppdaterad;
           return n + ' (' + (r.klara || []).length + ' av ' + (r.alla || []).length +
-                 ', utfall ' + r.utfall + ', uppdaterad ' + r.uppdaterad + ')\n' + lista +
+                 ', utfall ' + r.utfall + ', uppdaterad ' + uppdaterad + ')\n' + lista +
                  (r.fel ? '\n  FEL: ' + r.fel : '');
         }).join('\n\n');
       }
@@ -1228,7 +1246,7 @@ document.addEventListener('click', async (e) => {
     const t = tillstand();
     const text =
       'svky.se driftyta, felsökningsdata\n' +
-      'Kopierad: ' + new Date().toISOString() + '\n' +
+      'Kopierad: ' + formateraTid(new Date()) + '\n' +
       'Statusrad: ' + status.textContent.trim() + '\n' +
       'Väntar: ' + (t.vantande || '(inget)') +
       ' | Kör: ' + (t.korande || '(inget)') +

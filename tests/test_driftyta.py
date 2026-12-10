@@ -6,9 +6,11 @@ mot det friska - det friska är lätt att få rätt.
 """
 
 import datetime
+import http.client
 import importlib.util
 import json
 import re
+import socket
 import sys
 from pathlib import Path
 
@@ -302,7 +304,7 @@ def test_avslutad_korning_visar_tidpunkten(tmp_path):
         "resultat": "success", "avslutad": "Mon 2026-09-07 18:44:03 UTC",
         "exitkod": "0", "timer": "active", "aktiv": "inactive"}))
     html = yta.sida()
-    assert "18:44:03" in html
+    assert "2026-09-07 20:44:03 svensk tid" in html
     assert "kör just nu" not in html
 
 
@@ -867,17 +869,64 @@ def test_inget_engelskt_lage_visas(tmp_path, lage):
             f"{engelskt!r} står oöversatt i {lage} läge"
 
 
-def test_veckodagen_oversatts(tmp_path):
-    """systemd skriver "Mon 2026-09-07 20:54:23 UTC". Bara veckodagen är ett
-    ord, och den är den enda engelskan på raden."""
-    yta = _ladda_yta(_skriv(tmp_path, uppdaterare={
-        "resultat": "success", "avslutad": "Mon 2026-09-07 20:54:23 UTC",
-        "exitkod": "0", "timer": "active", "aktiv": "inactive"}))
+@pytest.mark.parametrize(("radata", "vantat"), [
+    ("Thu 2026-12-10 13:05:15 UTC", "2026-12-10 14:05:15 svensk tid"),
+    ("2026-07-10T12:43:39Z", "2026-07-10 14:43:39 svensk tid"),
+    ("2026-07-10T22:43:39.123456+00:00", "2026-07-11 00:43:39 svensk tid"),
+    ("2026-12-10T13:05:15+00:00", "2026-12-10 14:05:15 svensk tid"),
+    ("", '<span class="saknas">okänt</span>'),
+    (None, '<span class="saknas">okänt</span>'),
+    ("<okänd tid>", "&lt;okänd tid&gt;"),
+    ("2026-02-30T12:43:39Z", "2026-02-30T12:43:39Z"),
+])
+def test_tidsformat_och_reservvisning(tmp_path, radata, vantat):
+    yta = _ladda_yta(tmp_path / "lage.json")
 
-    html = yta.fragment()
+    assert yta._tid(radata) == vantat
 
-    assert "mån 2026-09-07 20:54:23 UTC" in html
-    assert "Mon 2026" not in html
+
+def test_driftytans_route_visar_svensk_tid(tmp_path):
+    staging = {
+        "resultat": {"besked": "Godkänt.", "tid": "2026-12-10T13:13:59.123456+00:00"},
+        "upptackta": {"exempel": {"fel": "Syntetiskt mål"}},
+        "digestar": {"exempel": {"main": {"hamtad": "2026-12-10T13:07:58+00:00"}}},
+    }
+    yta = _ladda_yta(_skriv(
+        tmp_path,
+        hamtad="2026-12-10T13:06:57+00:00",
+        uppdaterare={"resultat": "success", "avslutad": "Thu 2026-12-10 13:05:15 UTC"},
+        ci={"utfall": "success", "tid": "2026-07-10T12:43:39Z"},
+        tjanstemal=staging,
+        tjanstemal_produktion={"resultat": {"besked": "Återkallat.", "tid": "2026-07-10T12:11:34Z"}},
+    ))
+    yta.BEGARAN = tmp_path / "begaran"
+    yta.KORANDE = tmp_path / "korande"
+    yta.INLOGGNINGSFIL = tmp_path / "inlogg.json"
+    _lagg_forlopp(yta, tmp_path, utfall="fel", uppdaterad="2026-07-10T12:14:51+00:00")
+
+    def hamta(vag):
+        server, klient = socket.socketpair()
+        with server, klient:
+            server.settimeout(4)
+            klient.settimeout(4)
+            klient.sendall(f"GET {vag} HTTP/1.0\r\n\r\n".encode())
+            yta.Handler(server, ("127.0.0.1", 0), None)
+            server.shutdown(socket.SHUT_WR)
+            with http.client.HTTPResponse(klient) as svar:
+                svar.begin()
+                assert svar.status == 200
+                return svar.read()
+
+    html = hamta("/").decode()
+    assert "senast 2026-12-10 14:05:15 svensk tid" in html
+    assert "</code> 2026-07-10 14:43:39 svensk tid" in html
+    assert "Godkänt. 2026-12-10 14:13:59 svensk tid" in html
+    assert "Återkallat. 2026-07-10 14:11:34 svensk tid" in html
+    assert "<dt>Kontroll av GHCR</dt><dd>2026-12-10 14:07:58 svensk tid</dd>" in html
+    assert "uppdaterat 2026-07-10 14:14:51 svensk tid" in html
+    assert "Läget hämtat 2026-12-10 14:06:57 svensk tid" in html
+    assert hamta("/lage.json") == yta.LAGESFIL.read_bytes()
+    assert json.loads(hamta("/steg.json"))["promotera"]["uppdaterad"] == "2026-07-10T12:14:51+00:00"
 
 
 def test_okant_lage_visas_ooversatt(tmp_path):

@@ -261,4 +261,4 @@ def test_driftytans_route_visar_bada_skillnaderna(monkeypatch, tmp_path, prov):
         in html
     )
     assert f'href="{KALLA}/commit/{REVISION}"' in html
-    assert "2026-07-01 14:00 svensk tid" in html
+    assert "2026-07-01 14:00:00 svensk tid" in html
