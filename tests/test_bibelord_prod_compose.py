@@ -29,6 +29,12 @@ def test_git_ignorerar_bibelords_produktionsfil():
     assert resultat.startswith(".gitignore:")
 
 
+@pytest.mark.parametrize("register", ["tjanstemal/mal.json", "tjanstemal-staging/mal.json"])
+def test_git_ignorerar_driftens_malregister(register):
+    resultat = _kor("git", "check-ignore", "--no-index", "-v", register, cwd=_ROT)
+    assert resultat.startswith(".gitignore:")
+
+
 @_KOMPOSEPROV
 def test_bibelord_prod_compose_matchar_stagingkontraktet():
     def config(fil, *projekt):

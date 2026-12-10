@@ -1,56 +1,59 @@
 # Ta tjänstevägar och Bibelord till produktion
 
-Kör stegen i ordning på svky-servern i samma Bash-session. Stanna vid första avvikelsen och följ stegets backväg.
+Kör stegen i ordning på svky-servern i samma Bash-session. Stanna vid `STOPP` eller annat kommandofel och följ stegets backväg.
 Planera ett kort avbrott i steg 6 när Compose återskapar Caddy. Det steget påverkar all publik trafik.
 
 ## 1. Spara det som kör
 
 1. Kontrollera Compose-versionen och att Git har en ren arbetskopia. Utdata från `git status` betyder lokala ändringar.
-   Stoppa om Compose-versionen är minst 2.22.0 och äldre än 5.5.0.
+   Om Compose är äldre än 5.5.0, stoppa och fråga driftansvarig.
    Docker rättade hashberäkningen för `env_file` i Compose 5.5.0. [Docker Compose 5.5.0](https://github.com/docker/compose/releases/tag/v5.5.0)
    Annat än `700` på reservkatalogen eller `600` på kopiorna betyder att du behöver rätta behörigheten.
    Färre än sex verktyg eller en diff för utrullningsrevisionen stoppar steget.
 
    ```bash
-   cd ~/svk-short
+   stopp() { printf 'STOPP. %s\n' "$*" >&2 && return 1; }
+   cd ~/svk-short || stopp 'Fel arbetskatalog.'
    umask 077
    unset SVKY_IMAGE SVKY_PROD_TARGETS_DIR SVKY_STAGING_TARGETS_DIR COMPOSE_FILE COMPOSE_PROJECT_NAME
    for verktyg in git docker sqlite3 jq curl python3
    do
-       command -v "$verktyg" || break
+       command -v "$verktyg" || { stopp "Verktyget saknas: $verktyg"; break; }
    done
    docker compose version --short
-   git status --short --untracked-files=no
+   gitlage=$(git status --short --untracked-files=no) && test -z "$gitlage" || stopp "Kontrollera Git: $gitlage"
    reserv=$(mktemp -d "$HOME/svky-fore-byte.XXXXXX")
    printf '%s\n' "$reserv"
    prod=(docker compose --project-directory "$PWD" -p svk-short -f docker-compose.yml --env-file .env)
    staging=(docker compose --project-directory "$PWD" -p svky-staging -f docker-compose.staging.yml --env-file .env.staging)
    git rev-parse HEAD > "$reserv/git-fore"
    sudo cat /var/lib/svky/utrullat > "$reserv/utrullat-fore"
-   cmp "$reserv/git-fore" "$reserv/utrullat-fore"
+   cmp "$reserv/git-fore" "$reserv/utrullat-fore" || stopp 'HEAD och installerad driftkod avviker.'
    install -m 600 .env Caddyfile docker-compose.yml "$reserv/"
    stat -c '%a %n' "$reserv" "$reserv"/{.env,Caddyfile,docker-compose.yml}
    ```
 
 2. Spara körande image och lagring. Om någon container saknas ger `docker inspect` fel.
    Projektet ska vara `svk-short`. `/data` och `/config` ska visa respektive volymnamn nedan.
+   Om innehållet i Caddys monterade fil skiljer sig från kopian stoppar du bytet.
 
    ```bash
    app_id=$("${prod[@]}" ps -q svky)
    caddy_id=$("${prod[@]}" ps -q caddy)
    docker inspect -f '{{.State.Running}} {{index .Config.Labels "com.docker.compose.project"}}' "$app_id" "$caddy_id"
+   docker exec "$caddy_id" cat /etc/caddy/Caddyfile | cmp -s - "$reserv/Caddyfile" || stopp 'Körande Caddy använder en annan Caddyfile.'
    docker inspect -f '{{.Config.Image}}' "$app_id" | tee "$reserv/app-digest"
-   grep -xF "SVKY_IMAGE=$(cat "$reserv/app-digest")" "$reserv/.env"
-   grep -Ex '.+@sha256:[0-9a-f]{64}' "$reserv/app-digest"
+   grep -xF "SVKY_IMAGE=$(cat "$reserv/app-digest")" "$reserv/.env" || stopp 'Körande app och env-filen anger olika image.'
+   grep -Ex '.+@sha256:[0-9a-f]{64}' "$reserv/app-digest" || stopp 'Föregående app saknar digest.'
    docker image inspect "$(cat "$reserv/app-digest")" --format '{{.Id}}' | tee "$reserv/app-image-id"
    docker inspect -f '{{.Image}}' "$app_id" | diff - "$reserv/app-image-id"
    docker inspect -f '{{.Config.Image}} {{.Image}}' "$caddy_id" | tee "$reserv/caddy-image"
    docker inspect -f '{{range .Mounts}}{{println .Destination .Type .Name}}{{end}}' "$caddy_id" | tee "$reserv/caddy-volymer"
-   grep -xF '/data volume svk-short_caddy_data' "$reserv/caddy-volymer"
-   grep -xF '/config volume svk-short_caddy_config' "$reserv/caddy-volymer"
+   grep -xF '/data volume svk-short_caddy_data' "$reserv/caddy-volymer" || stopp 'Fel certifikatvolym på /data.'
+   grep -xF '/config volume svk-short_caddy_config' "$reserv/caddy-volymer" || stopp 'Fel konfigurationsvolym på /config.'
    docker exec "$caddy_id" caddy version | tee "$reserv/caddy-version"
    sqlite3 -readonly data/links.db 'SELECT version FROM schema_version ORDER BY version' | tee "$reserv/schema-fore"
-   test -s "$reserv/schema-fore"
+   test -s "$reserv/schema-fore" || stopp 'Schemalistan är tom.'
    stat -c '%u:%g' data/links.db > "$reserv/db-agare"
    ```
 
@@ -66,13 +69,38 @@ Planera ett kort avbrott i steg 6 när Compose återskapar Caddy. Det steget på
    read -rp 'Samlingskod: ' samling
    kortlank() {
        curl -fsS -o /dev/null -w '%{http_code}\n%header{location}\n' "https://svky.se/$kortkod" |
-           diff - <(printf '302\n%s\n' "$kortmal")
+           diff - <(printf '302\n%s\n' "$kortmal") || stopp 'Kortlänken ger fel status eller Location.'
    }
+   spara_tillstand() {
+       local fil namn
+       fil=$(mktemp "$reserv/tillstand.XXXXXX") || { stopp 'Kunde inte skapa tillståndsfilen.'; return 1; }
+       {
+           for namn in reserv prod staging kortkod kortmal samling commit kandidat caddy_id app_id staging_id ny_caddy caddy_forprov bibel; do
+               declare -p "$namn" 2>/dev/null || continue
+           done
+           declare -f stopp kortlank spara_tillstand
+       } > "$fil" && mv -f "$fil" "$reserv/tillstand.sh" || stopp 'Kunde inte spara tillståndet.'
+   }
+   spara_tillstand
    kortlank
    curl -fsS -o /dev/null -w '%{http_code}\n' "https://svky.se/$samling"
    ```
 
    En diff visar fel status eller Location. Samlingen ska ge `200`. Kontrollera även att sidan visar rätt samling.
+
+Om SSH bryts, öppna en ny Bash-session. Använd sökvägen som steget skrev ut. Tillståndsfilen har läge `600`.
+Fel ägare, läge eller filtyp betyder att du ska utreda filen innan du läser in den. Kontrollera aktuell drift innan du fortsätter.
+
+```bash
+stopp() { printf 'STOPP. %s\n' "$*" >&2 && return 1; }
+cd ~/svk-short
+umask 077
+unset SVKY_IMAGE SVKY_PROD_TARGETS_DIR SVKY_STAGING_TARGETS_DIR COMPOSE_FILE COMPOSE_PROJECT_NAME
+read -rp 'Reservkatalog: ' reserv
+test ! -L "$reserv/tillstand.sh" &&
+    test "$(stat -c '%a:%u' "$reserv/tillstand.sh")" = "600:$(id -u)" &&
+    source "$reserv/tillstand.sh" || stopp 'Kontrollera tillståndsfilen.'
+```
 
 **Backväg.** Avbryt om någon kontroll faller. Produktionen kör vidare. Behåll kopiorna åtkomstskyddade inför nästa försök.
 
@@ -82,23 +110,26 @@ Planera ett kort avbrott i steg 6 när Compose återskapar Caddy. Det steget på
    Klicka **Hämta driftkod** i driftytan. Stoppa om HEAD avviker från den granskade commiten.
 
    ```bash
+   printf 'Reservkatalog: %s\n' "$reserv"
    read -rp 'Granskad commit: ' commit
    read -rp 'Granskad image med digest: ' kandidat
-   [[ "$commit" =~ ^[0-9a-f]{40}$ && "$kandidat" =~ @sha256:[0-9a-f]{64}$ ]]
-   test "$(git rev-parse HEAD)" = "$commit"
+   [[ "$commit" =~ ^[0-9a-f]{40}$ && "$kandidat" =~ @sha256:[0-9a-f]{64}$ ]] &&
+       test "$(git rev-parse HEAD)" = "$commit" &&
+       spara_tillstand || stopp 'Kontrollera commit, kandidat och tillståndsfil.'
    ```
 
 2. Klicka **Rulla ut drift/**, som installerar driftkoden. Vänta tills driftytan kommer tillbaka.
    En annan revision, skillnad i installerade filer, `disabled` eller `inactive` stoppar steget.
 
    ```bash
-   test "$(cat /var/lib/svky/utrullat)" = "$commit"
-   cmp drift/svky-driftyta.py /usr/local/bin/svky-driftyta
-   cmp drift/systemd/svky-begaran-promotera.service /etc/systemd/system/svky-begaran-promotera.service
+   test "$(cat /var/lib/svky/utrullat)" = "$commit" || stopp 'Fel installerad revision.'
+   cmp drift/svky-driftyta.py /usr/local/bin/svky-driftyta &&
+       cmp drift/systemd/svky-begaran-promotera.service /etc/systemd/system/svky-begaran-promotera.service ||
+       stopp 'Installerad driftyta eller promotortjänst avviker.'
    for enhet in svky-begaran-{godkann,aterkalla}-mal-produktion.path; do
-       cmp "drift/systemd/$enhet" "/etc/systemd/system/$enhet"
-       systemctl is-enabled "$enhet"
-       systemctl is-active "$enhet"
+       cmp "drift/systemd/$enhet" "/etc/systemd/system/$enhet" &&
+           systemctl is-enabled "$enhet" && systemctl is-active "$enhet" ||
+           { stopp "Fel installerad enhet eller driftläge: $enhet"; break; }
    done
    ```
 
@@ -124,28 +155,7 @@ Planera ett kort avbrott i steg 6 när Compose återskapar Caddy. Det steget på
 
    Kräv att körande staging matchar steg 3. Prova staging över tailnet före bytet.
 
-**Backväg.** Stoppa stagingtimern före återgången. Vänta tills ett eventuellt pågående uppdateringsjobb avslutar. Appen och Caddy kör vidare.
-Backvägen förutsätter att de två produktionsenheterna tillkom vid denna utrullning.
-Om de fanns tidigare, behåll enheterna och återställ deras tidigare lägen med systemctl.
-
-Vänta vid `active`, `activating` eller `deactivating` för stagingjobbet. Fortsätt först efter `inactive` eller `failed`.
-
-```bash
-sudo systemctl stop svky-staging-uppdatera.timer
-systemctl is-active svky-staging-uppdatera.service
-```
-
-```bash
-sudo systemctl disable --now svky-begaran-{godkann,aterkalla}-mal-produktion.path
-sudo rm -f /etc/systemd/system/svky-begaran-{godkann,aterkalla}-mal-produktion.path
-git switch --detach "$(cat "$reserv/git-fore")"
-sudo systemctl start svky-begaran-rulla-ut.service
-test "$(cat /var/lib/svky/utrullat)" = "$(cat "$reserv/git-fore")"
-systemctl is-active svky-driftyta.service
-```
-
-Vid en annan utrullningsrevision eller inaktiv driftyta, rätta återgången. Kontrollera stagingknapparna i driftytan.
-Låt timern stå still tills gammal driftkod och stagingkandidat åter hör ihop. Starta den då igen.
+**Backväg.** Följ [driftkodens backväg](produktionsbyte-backa.md#backa-driftkoden) om driftytan faller.
 
 ## 3. Förprova kandidat och backup
 
@@ -153,6 +163,7 @@ Låt timern stå still tills gammal driftkod och stagingkandidat åter hör ihop
    Starta inga manuella uppdateringar eller hämtningar av driftkod förrän appbytet är klart.
 
    ```bash
+   printf 'Reservkatalog: %s\n' "$reserv"
    sudo systemctl stop svky-staging-uppdatera.timer
    systemctl is-active svky-staging-uppdatera.service
    "${prod[@]}" config -q
@@ -160,7 +171,7 @@ Låt timern stå still tills gammal driftkod och stagingkandidat åter hör ihop
    staging_id=$("${staging[@]}" ps -q svky)
    docker inspect -f '{{.Config.Image}}' "$staging_id" | diff - <(printf '%s\n' "$kandidat")
    docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$kandidat" | diff - <(git rev-parse HEAD)
-   test "$(git rev-parse HEAD)" = "$commit"
+   test "$(git rev-parse HEAD)" = "$commit" && spara_tillstand || stopp 'Kontrollera HEAD och tillståndsfilen.'
    ```
 
    Ett aktivt stagingjobb, Compose-fel, tom revision eller diff stoppar steget. `config -q` skriver inga miljövärden.
@@ -175,7 +186,7 @@ Låt timern stå still tills gammal driftkod och stagingkandidat åter hör ihop
    En timerkapplöpning har tidigare lämnat staging utan `TJANS_PUBLICERING=1`. Läs värdet i containern och kontrollera WAL.
 
    ```bash
-   "${staging[@]}" exec -T svky printenv TJANS_PUBLICERING
+   "${staging[@]}" exec -T svky printenv TJANS_PUBLICERING | grep -x 1 || stopp 'Stagingappen saknar TJANS_PUBLICERING=1.'
    "${staging[@]}" exec -T svky ls -l /app/data/links.db-{wal,shm}
    ```
 
@@ -185,6 +196,7 @@ Låt timern stå still tills gammal driftkod och stagingkandidat åter hör ihop
    "${staging[@]}" up -d --no-deps --no-build --pull never svky
    staging_id=$("${staging[@]}" ps -q svky)
    docker inspect -f '{{.Config.Image}}' "$staging_id" | diff - <(printf '%s\n' "$kandidat")
+   spara_tillstand
    drift/svky-promotera.sh
    ```
 
@@ -241,62 +253,18 @@ Starta stagingtimern igen om driftkod och staging är i fas.
 Kontrollera HEAD och kandidat igen direkt före bytet. Gör om förprovet vid en diff, annan container eller annan digest.
 
 ```bash
-test "$(git rev-parse HEAD)" = "$commit"
-test "$("${staging[@]}" ps -q svky)" = "$staging_id"
-docker inspect -f '{{.Config.Image}}' "$staging_id" | diff - <(printf '%s\n' "$kandidat")
-drift/svky-promotera.sh --ja
+printf 'Reservkatalog: %s\n' "$reserv"
+test "$(git rev-parse HEAD)" = "$commit" &&
+    test -n "$staging_id" && test "$("${staging[@]}" ps -q svky)" = "$staging_id" &&
+    (docker inspect -f '{{.Config.Image}}' "$staging_id" | diff - <(printf '%s\n' "$kandidat")) &&
+    drift/svky-promotera.sh --ja || stopp 'Kontrollera HEAD, stagingcontainer och promotorns logg.'
 ```
 
 Skriptet verifierar signatur, driftfiler, effektiv Compose, körande container och namninventering igen.
 Det sparar en färsk integritetskontrollerad backup. Skriv upp den exakta sökväg som skriptet visar.
 Skriptet byter bara appen och ska avsluta med `Produktionen kör` följt av rätt digest. `AVBRUTET` eller `FEL` stoppar bytet.
 
-**Backväg.** Om schemalistan ser likadan ut försöker skriptet återställa app och env automatiskt.
-Kontrollera då föregående digest och schemalistan från steg 1. Kräv även frisk app, frisk samling och rätt kortlänk.
-Skriptet vägrar backa automatiskt om migrationerna ändrade schemat. Läs lägesbeskedet och jämför hela schemalistan med provet.
-
-Om föregående image klarade skrivprovet mot exakt samma schema kan du backa appen med den uppgraderade databasen kvar.
-Vid delvis migrerat schema behöver du först prova just det schemat på en kopia. Om provet faller, välj återläsning.
-Efter steg 6 stoppar du publiceraren och återställer Caddy innan du backar appen.
-
-```bash
-"${prod[@]}" stop publicerare
-install -m 600 "$reserv/.env" .env
-"${prod[@]}" up -d --no-deps --no-build --pull never svky
-docker inspect -f '{{.Image}}' "$("${prod[@]}" ps -q svky)" | diff - "$reserv/app-image-id"
-```
-
-Om diffen visar fel image eller appen saknar hälsa, rätta återgången. Kontrollera kortlänk och samling på nytt.
-Om du väljer återläsning förlorar du ändringar efter backuptidpunkten. Stoppa app, publicerare och eventuella andra skrivare först.
-Fel schema, annat än `ok` eller en container som ännu kör stoppar återläsningen.
-
-```bash
-read -rp 'Exakt backupfil från promoteringen: ' backup
-test -s "$backup"
-sqlite3 -readonly "$backup" 'PRAGMA integrity_check'
-sqlite3 -readonly "$backup" 'SELECT version FROM schema_version ORDER BY version' | diff - "$reserv/schema-fore"
-"${prod[@]}" stop publicerare svky
-"${prod[@]}" ps -q --status running publicerare svky
-```
-
-```bash
-sparad_db=$(mktemp -d "$reserv/databas-fore-aterlasning.XXXXXX")
-sudo install -m 600 data/links.db "$sparad_db/links.db"
-for fil in data/links.db-{wal,shm}; do
-    [[ ! -e "$fil" ]] || sudo install -m 600 "$fil" "$sparad_db/"
-done
-sudo install -m 0644 "$backup" data/links.db.aterlasning
-sudo chown "$(cat "$reserv/db-agare")" data/links.db.aterlasning
-sudo rm -f data/links.db-{wal,shm}
-sudo mv -f data/links.db.aterlasning data/links.db
-sqlite3 -readonly data/links.db 'PRAGMA integrity_check'
-sqlite3 -readonly data/links.db 'SELECT version FROM schema_version ORDER BY version' | diff - "$reserv/schema-fore"
-install -m 600 "$reserv/.env" .env
-"${prod[@]}" up -d --no-deps --no-build --pull never svky
-```
-
-Efter start ska föregående image, kortlänk och samling svara.
-En återläst fil med `0600` stoppar publiceraren. Kontrollera rättigheterna igen vid nästa appbyte.
+**Backväg.** Följ [appens backväg](produktionsbyte-backa.md#backa-appen) vid fel i bytet.
 
 ## 5. Verifiera appen
 
@@ -304,13 +272,15 @@ En annan digest, en annan schemalista eller utebliven `200` från `/healthz` sto
 En diff från kortlänken visar fel status eller Location. Samlingen ska ge `200` och visa rätt innehåll.
 
 ```bash
+printf 'Reservkatalog: %s\n' "$reserv"
 app_id=$("${prod[@]}" ps -q svky)
+spara_tillstand
 docker inspect -f '{{.Config.Image}}' "$app_id" | diff - <(printf '%s\n' "$kandidat")
 sqlite3 -readonly data/links.db 'SELECT version FROM schema_version ORDER BY version' | diff - "$reserv/schema-provat"
 curl -fsS -o /dev/null -w '%{http_code}\n' https://svky.se/healthz
 kortlank
 curl -fsS -o /dev/null -w '%{http_code}\n' "https://svky.se/$samling"
-docker exec "$app_id" printenv TJANS_PUBLICERING
+docker exec "$app_id" printenv TJANS_PUBLICERING | grep -x 1 || stopp 'Produktionsappen saknar TJANS_PUBLICERING=1.'
 docker exec "$app_id" ls -l /app/data/links.db-{wal,shm}
 stat -c '%A %n' data data/links.db{,-wal,-shm}
 ```
@@ -333,7 +303,7 @@ sudo systemctl start svky-staging-uppdatera.timer
 systemctl is-active svky-staging-uppdatera.timer
 ```
 
-**Backväg.** Vid kvarstående appfel, följ [appens backväg](#4-byt-app). Vid fel i tjänsteberedskapen, lämna Caddy i det gamla läget.
+**Backväg.** Vid kvarstående appfel, följ [appens backväg](produktionsbyte-backa.md#backa-appen). Vid fel i tjänsteberedskapen, lämna Caddy i det gamla läget.
 
 ## 6. Byt Caddy och starta publiceraren
 
@@ -343,43 +313,59 @@ systemctl is-active svky-staging-uppdatera.timer
    Ett streck på läspositionen för other innebär att publiceraren saknar läsrätt till Caddyfile. Rätta med `chmod o+r Caddyfile`.
 
    ```bash
-   test "$("${prod[@]}" ps -q caddy)" = "$caddy_id"
-   stat -c '%A %n' Caddyfile
-   "${prod[@]}" config --format json | jq -e '
+   printf 'Reservkatalog: %s\n' "$reserv"
+   ny_caddy=caddy:2.11.4-alpine@sha256:6aeddd44c3078b0f9a35206472a11420648a79c184603ef95957d0a20044cb2b
+   caddy_forprov=0
+   test -n "$caddy_id" && test "$("${prod[@]}" ps -q caddy)" = "$caddy_id" &&
+       (stat -c '%A %n' Caddyfile | grep -E '^.{7}r') &&
+       ("${prod[@]}" config --format json | jq -e --arg image "$ny_caddy" '
        . as $c | .name == "svk-short" and
+       .services.caddy.image == $image and
        ([.services.caddy.volumes[] | select(.target == "/data" or .target == "/config" or .target == "/run/svky-caddy")
            | {key: .target, value: $c.volumes[.source].name}] | from_entries) ==
        {"/data":"svk-short_caddy_data","/config":"svk-short_caddy_config","/run/svky-caddy":"svk-short_caddy_admin"} and
-       any(.services.publicerare.volumes[]; .target == "/run/svky-caddy" and .source == "caddy_admin" and .read_only)'
-   mal=$("${prod[@]}" config --format json | jq -er '.services.publicerare.volumes[] | select(.target == "/mal" and .read_only).source')
-   stagingmal=$("${staging[@]}" --profile tjansteproxy config --format json | jq -er '.services.publicerare.volumes[] | select(.target == "/mal").source')
-   test -n "$mal" && test -n "$stagingmal" && test "$(realpath -m "$mal")" != "$(realpath -m "$stagingmal")"
-   mkdir -p -m 755 -- "$mal"
-   test -w "$mal" && test ! -L "$mal/mal.json"
-   test -e "$mal/mal.json" || ( set -o noclobber && printf '{}\n' > "$mal/mal.json" )
-   jq -e '. == {}' "$mal/mal.json"
-   chmod o+x "$mal"
-   chmod o+r "$mal/mal.json"
+       any(.services.publicerare.volumes[]; .target == "/run/svky-caddy" and .source == "caddy_admin" and .read_only)') &&
+       mal=$("${prod[@]}" config --format json | jq -er '.services.publicerare.volumes[] | select(.target == "/mal" and .read_only).source') &&
+       stagingmal=$("${staging[@]}" --profile tjansteproxy config --format json | jq -er '.services.publicerare.volumes[] | select(.target == "/mal" and .read_only).source') &&
+       test -n "$mal" && test -n "$stagingmal" &&
+       mal=$(realpath -m "$mal") && stagingmal=$(realpath -m "$stagingmal") && test "$mal" != "$stagingmal" &&
+       mkdir -p -m 755 -- "$mal" && test -w "$mal" && test ! -L "$mal/mal.json" &&
+       (test -e "$mal/mal.json" || (set -o noclobber && printf '{}\n' > "$mal/mal.json")) &&
+       jq -e '. == {}' "$mal/mal.json" &&
+       chmod o+x "$mal" && chmod o+r "$mal/mal.json" &&
+       caddy_forprov=1 && spara_tillstand || {
+           caddy_forprov=0
+           stopp 'Kontrollera Caddy, monteringar och målregistret.'
+       }
    ```
 
    Kräv `true` från båda JSON-kontrollerna. `SVKY_PROD_TARGETS_DIR` i `.env` styr katalogen. Förvalet är `./tjanstemal`.
    Utred ett befintligt register med innehåll innan du fortsätter. Skriv aldrig över dess mål.
    Compose skapar socketvolymen. Caddy skapar `/run/svky-caddy/admin.sock` i volymen när containern startar.
 
-2. Hämta Caddys låsta image och bygg publiceraren medan gamla Caddy kör. Felkod stoppar före avbrottet.
+2. Hämta Caddys låsta image och bygg publiceraren medan gamla Caddy kör.
+   Fel digest i Compose eller utebliven digest i `RepoDigests` stoppar före avbrottet. Detsamma gäller byggfel.
    Återskapa sedan bara Caddy. App-ID ska vara oförändrat. Saknad socket eller annan behörighet än `600 0:0` betyder fel.
 
    ```bash
-   "${prod[@]}" pull caddy
-   "${prod[@]}" build publicerare
-   "${prod[@]}" up -d --no-deps caddy
-   test "$("${prod[@]}" ps -q caddy)" != "$caddy_id"
-   test "$("${prod[@]}" ps -q svky)" = "$app_id"
-   "${prod[@]}" exec -T caddy caddy version
-   "${prod[@]}" exec -T caddy sh -ec 'test -S /run/svky-caddy/admin.sock && stat -c "%a %u:%g" /run/svky-caddy/admin.sock'
-   docker inspect -f '{{range .Mounts}}{{println .Destination .Type .Name}}{{end}}' "$("${prod[@]}" ps -q caddy)" |
-       grep -xE '/(data|config) volume svk-short_caddy_(data|config)' | sort |
-       diff - <(grep -xE '/(data|config) volume svk-short_caddy_(data|config)' "$reserv/caddy-volymer" | sort)
+   test "${caddy_forprov:-0}" = 1 && test -n "$ny_caddy" && test -n "$app_id" &&
+       test "$("${prod[@]}" ps -q caddy)" = "$caddy_id" && test "$("${prod[@]}" ps -q svky)" = "$app_id" &&
+       ("${prod[@]}" config --images caddy | grep -xF "$ny_caddy") &&
+       "${prod[@]}" pull caddy &&
+       (docker image inspect "$ny_caddy" --format '{{range .RepoDigests}}{{println .}}{{end}}' |
+           grep -xF -e "caddy@${ny_caddy##*@}" -e "docker.io/library/caddy@${ny_caddy##*@}") &&
+       "${prod[@]}" build publicerare &&
+       "${prod[@]}" up -d --no-deps caddy &&
+       ny_caddy_id=$("${prod[@]}" ps -q caddy) &&
+       test -n "$ny_caddy_id" && test "$ny_caddy_id" != "$caddy_id" &&
+       test "$("${prod[@]}" ps -q svky)" = "$app_id" &&
+       (docker inspect -f '{{.Config.Image}}' "$ny_caddy_id" | grep -xF "$ny_caddy") &&
+       ("${prod[@]}" exec -T caddy caddy version | grep -E '^v2\.11\.4 ') &&
+       ("${prod[@]}" exec -T caddy sh -ec 'test -S /run/svky-caddy/admin.sock && stat -c "%a %u:%g" /run/svky-caddy/admin.sock' | grep -xF '600 0:0') &&
+       (docker inspect -f '{{range .Mounts}}{{println .Destination .Type .Name}}{{end}}' "$ny_caddy_id" |
+           grep -xE '/(data|config) volume svk-short_caddy_(data|config)' | sort |
+           diff - <(grep -xE '/(data|config) volume svk-short_caddy_(data|config)' "$reserv/caddy-volymer" | sort)) ||
+       stopp 'Caddy-bytet nådde inte klart. Kontrollera sista kommandot och körande container.'
    ```
 
    Kräv Caddy `v2.11.4`, tom volymdiff och en ny Caddy-container. En felaktig volymdiff betyder att du ska backa.
@@ -394,33 +380,26 @@ systemctl is-active svky-staging-uppdatera.timer
    kortlank
    ```
 
-4. Starta publiceraren. Läs status via appens montering. En saknad fil, `null`, en annan revision eller ett fel stoppar steget.
-   Vänta på `true` innan du går vidare.
+4. Starta publiceraren. Vänta högst 30 sekunder på status via appens montering.
+   Om filen fortfarande saknas eller visar fel revision eller felmeddelande får du `STOPP`.
 
    ```bash
-   "${prod[@]}" up -d --no-deps --no-build publicerare
-   "${prod[@]}" exec -T svky cat /app/tjanstestatus/status.json |
-       jq -e '.onskad_revision == 0 and .tillampad_revision == 0 and .aktiva_vagar == [] and .mal == {} and .fel == []
-           and (now - (.kontrollerad | sub("\\.[0-9]+\\+00:00$"; "Z") | sub("\\+00:00$"; "Z") | fromdateiso8601) < 60)'
+   statusprov='.onskad_revision == 0 and .tillampad_revision == 0 and .aktiva_vagar == [] and .mal == {} and .fel == []
+       and (now - (.kontrollerad | sub("\\.[0-9]+\\+00:00$"; "Z") | sub("\\+00:00$"; "Z") | fromdateiso8601) < 60)'
+   "${prod[@]}" up -d --no-deps --no-build publicerare &&
+       timeout 30 bash -o pipefail -c '
+           prov=$1
+           shift
+           until "$@" exec -T svky cat /app/tjanstestatus/status.json 2>/dev/null | jq -e "$prov" >/dev/null 2>&1
+           do
+               sleep 1
+           done
+           echo "Tom revision OK."
+       ' _ "$statusprov" "${prod[@]}" || stopp 'Publiceraren tillämpade inte tom revision inom 30 sekunder.'
    kortlank
    ```
 
-**Backväg.** Stoppa publiceraren först. Starta bara Caddy med den sparade basfilen, Compose-filen och exakt samma lokala image.
-Behåll den fungerande appen och båda Caddy-volymerna. En tom image-referens eller felkod stoppar återgången.
-
-```bash
-"${prod[@]}" stop publicerare
-read -r tidigare_ref tidigare_id < "$reserv/caddy-image"
-test "$(docker image inspect -f '{{.Id}}' "$tidigare_id")" = "$tidigare_id"
-reservtagg="svky-caddy-fore:${tidigare_id:7:12}"
-docker tag "$tidigare_id" "$reservtagg"
-printf 'services:\n  caddy:\n    image: %s\n    volumes:\n      - "%s:/etc/caddy/Caddyfile:ro"\n' "$reservtagg" "$reserv/Caddyfile" > "$reserv/caddy-backa.yml"
-docker compose --project-directory "$PWD" -p svk-short --env-file .env \
-    -f "$reserv/docker-compose.yml" -f "$reserv/caddy-backa.yml" up -d --no-deps --no-build --pull never caddy
-docker inspect -f '{{.Image}}' "$("${prod[@]}" ps -q caddy)" | diff - <(printf '%s\n' "$tidigare_id")
-```
-
-Om diffen visar fel image-ID, rätta återgången. Upprepa kontrollerna för båda HTTPS-värdarna och kortlänken.
+**Backväg.** Följ [Caddys backväg](produktionsbyte-backa.md#backa-caddy) vid fel i bytet eller publiceraren.
 
 ## 7. Starta och aktivera Bibelord
 
@@ -428,12 +407,15 @@ Om diffen visar fel image-ID, rätta återgången. Upprepa kontrollerna för bå
    Ange nyckeln i den lokala editorn med avstängda säkerhetskopior. Stäng av eventuell terminalinspelning.
 
    ```bash
-   docker network inspect -f '{{.Internal}} {{index .Labels "com.docker.compose.project"}}' svk-short_tjanster
-   test -e bibelord-rss/.env.prod || install -m 600 /dev/null bibelord-rss/.env.prod
-   chmod 600 bibelord-rss/.env.prod
-   nano --ignorercfiles bibelord-rss/.env.prod
-   stat -c '%a %n' bibelord-rss/.env.prod
-   grep -q '^SVK_WEBAPI_KEY=.' bibelord-rss/.env.prod
+   printf 'Reservkatalog: %s\n' "$reserv"
+   (docker network inspect -f '{{.Internal}} {{index .Labels "com.docker.compose.project"}}' svk-short_tjanster |
+       grep -xF 'true svk-short') &&
+       test ! -L bibelord-rss/.env.prod &&
+       (test -e bibelord-rss/.env.prod || install -m 600 /dev/null bibelord-rss/.env.prod) &&
+       chmod 600 bibelord-rss/.env.prod &&
+       nano --ignorercfiles bibelord-rss/.env.prod &&
+       stat -c '%a %n' bibelord-rss/.env.prod &&
+       grep -q '^SVK_WEBAPI_KEY=.' bibelord-rss/.env.prod || stopp 'Kontrollera målnät och produktionsnyckel.'
    ```
 
    Lägg värdet på raden `SVK_WEBAPI_KEY=` i editorn. Kräv `true svk-short`, läge `600` och godkänd tyst nyckelkontroll.
@@ -446,7 +428,7 @@ Om diffen visar fel image-ID, rätta återgången. Upprepa kontrollerna för bå
    ```bash
    starttid=$(date -u +%s)
    bibel=(docker compose -f bibelord-rss/compose.prod.yml)
-   "${bibel[@]}" up -d --build
+   spara_tillstand && "${bibel[@]}" up -d --build || stopp 'Bibelord startade inte.'
    "${bibel[@]}" exec -T bibelord-rss python -c '
    import json, sys, urllib.request, xml.etree.ElementTree as ET
    from datetime import datetime
@@ -483,6 +465,20 @@ Om diffen visar fel image-ID, rätta återgången. Upprepa kontrollerna för bå
 
 Om socketen faller och vägen ligger kvar, stoppa Bibelord direkt. Stoppa sedan publiceraren och återställ Caddy enligt steg 6.
 Kontrollera önskad revision innan du godkänner målet igen. Ett nytt godkännande kan publicera en kvarstående väg direkt.
+
+## 8. Ta bort reservkatalogen efter avslutat byte
+
+Behåll reservkatalogen tills du har bekräftat bytet, följt ett versbyte och avslutat backningsfönstret.
+Den innehåller `.env` med hemligheter och provkopian av databasen. Radera katalogen när du inte längre behöver den.
+En avvikande sökväg eller en katalog som fortfarande finns ger `STOPP`.
+
+```bash
+printf 'Reservkatalog att ta bort: %s\n' "$reserv"
+read -rp 'Skriv radera för att ta bort katalogen: ' svar
+test "$svar" = radera && [[ "$reserv" == "$HOME"/svky-fore-byte.* && "${reserv#"$HOME"/}" != */* ]] &&
+    test -d "$reserv" && test ! -L "$reserv" && rm -r -- "$reserv" &&
+    test ! -e "$reserv" || stopp 'Reservkatalogen finns kvar.'
+```
 
 ## Lokalt provade versioner
 

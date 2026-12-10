@@ -154,6 +154,14 @@ Den går från förberedelser och torrkörning till appbyte, Caddy-byte och akti
 Vid senare appbyten använder du promoteringen med samma kontroller av staging, driftkod och backup.
 Ny app kräver inget Caddy-byte om Caddys driftkonfiguration är oförändrad.
 
+```sh
+drift/svky-promotera.sh
+drift/svky-promotera.sh --ja
+```
+
+Torrkörningen verifierar signatur, driftrevision, effektiv Compose, backup och namninventering.
+Med `--ja` byter skriptet appen och kontrollerar apphälsa och WAL.
+
 Cosign installeras en gång:
 
 ```sh
@@ -191,8 +199,11 @@ alltså ingen, avsättning sker i adminytan där den syns i audit-loggen.
 
 ## Fallgropar
 
-- **Git kan byta ut den monterade Caddyfilen.** Då behåller den körande containern den gamla filen.
-  Följ [Caddy-steget i produktionskörlistan](produktionsbyte.md#6-byt-caddy-och-starta-publiceraren).
+- **En ändrad Caddyfile kräver omstart.** `up -d` jämför Compose-definitionen.
+  Det jämför inte innehållet i den monterade filen. Git kan ge filen en ny inode medan containern behåller den gamla.
+  Vid en ren filändring, kör `docker compose restart caddy` i produktionsprojektet under ett godkänt avbrott.
+  `caddy reload` i den körande containern läser fortfarande filen från den gamla inoden.
+  Följ [körlistan](produktionsbyte.md#6-byt-caddy-och-starta-publiceraren) när du inför produktionspubliceraren.
 - **Byter tailnetet namn i Tailscale-adminen** slutar certifikaten gälla,
   eftersom de är utställda på FQDN:en. Kör `sudo tailscale serve reset` och
   båda serve-raderna igen, och rätta `BASE_URL` i `.env.staging`.
