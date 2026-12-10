@@ -29,6 +29,7 @@ from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs
+from zoneinfo import ZoneInfo
 
 LAGESFIL = Path(os.environ.get("SVKY_LAGESFIL", "/var/lib/svky/lage.json"))
 BEGARAN = Path(os.environ.get("SVKY_BEGARAN", "/var/lib/svky/begaran"))
@@ -371,9 +372,7 @@ def _driftkort(drift: dict) -> str:
     outrullade = drift.get("outrullade")
     olasbara = drift.get("olasbara")
 
-    if efter in (None, ""):
-        status, klass = "okänt", "fel"
-    elif olasbara:
+    if efter in (None, "") or olasbara:
         status, klass = "okänt", "fel"
     elif outrullade:
         status, klass = "ej utrullad", "fel"
@@ -416,6 +415,46 @@ def _maluppgifter(mal: dict) -> str:
         f"<details><summary>Vägar och hälsa</summary><ul>{vagar}</ul>"
         f"<p>Hälsoväg <code>{esc(mal['halsovag'])}</code></p></details>"
     )
+
+
+def _digestuppgifter(data: dict) -> str:
+    if saknas := data.get("saknas"):
+        return f'<p>{esc(saknas)}</p>'
+    main = data.get("main") or {}
+    kord, last, senaste = data.get("kor"), data.get("last"), main.get("digest")
+    if not any((kord, last, main)):
+        return f'<p>{esc(data.get("fel") or "Digestuppgifter saknas.")}</p>'
+
+    rader = (
+        ("Körande digest", kord),
+        ("Compose-lås", last),
+        ("Main i GHCR", senaste),
+    )
+    lista = "".join(
+        f'<dt>{namn}</dt><dd><code>{esc(varde)}</code></dd>' if varde
+        else f'<dt>{namn}</dt><dd class="saknas">Okänt</dd>'
+        for namn, varde in rader
+    )
+    if main.get("commitlank") and main.get("revision"):
+        lista += (
+            '<dt>Revision för main</dt>'
+            f'<dd><a href="{esc(main["commitlank"])}"><code>{esc(main["revision"])}</code></a></dd>'
+        )
+    if main.get("hamtad"):
+        tid = datetime.fromisoformat(main["hamtad"]).astimezone(ZoneInfo("Europe/Stockholm"))
+        lista += f'<dt>Kontroll av GHCR</dt><dd>{tid:%Y-%m-%d %H:%M} svensk tid</dd>'
+    besked = data.get("fel") or main.get("fel")
+    information = f'<p class="saknas">{esc(besked)}</p>' if besked else ""
+
+    varningar = []
+    if kord and last and kord != last:
+        varningar.append("Containern kör en annan digest än Compose-låset.")
+    if last and senaste and last != senaste:
+        varningar.append("Main i GHCR pekar på en annan digest än Compose-låset.")
+    if varningar and data.get("rutin"):
+        varningar.append(f'<a href="{esc(data["rutin"])}">Så byter du digest</a>')
+    varning = f'<p class="varning">{" ".join(varningar)}</p>' if varningar else ""
+    return f'<dl class="maldigestar">{lista}</dl>{information}{varning}'
 
 
 def _tjanstemal(sektion: str, data: dict, inaktiva: set, lagefel: str | None) -> str:
@@ -465,7 +504,8 @@ def _tjanstemal(sektion: str, data: dict, inaktiva: set, lagefel: str | None) ->
             </form>"""
         rader.append(
             f'<li><h3>{esc(mal_id) or "Mål utan ID"}</h3><p>{esc(status)}</p>'
-            f"{varning}{uppgifter}{knapp}</li>"
+            f"{varning}{uppgifter}{_digestuppgifter(data.get('digestar', {}).get(mal_id, {}))}"
+            f"{knapp}</li>"
         )
     felrader = "".join(
         f'<p class="varning">{esc(data[nyckel])}</p>'
@@ -831,6 +871,15 @@ SKAL = r"""<!doctype html>
  .mallista h3, .mallista h4 { font-size: .95rem; }
  .mallista details { margin-bottom: .5rem; }
  .mallista summary { cursor: pointer; }
+ .maldigestar { display: grid; grid-template-columns: minmax(0, 1fr);
+                gap: .15rem 1rem; margin: .6rem 0; }
+ .maldigestar dt { font-weight: 600; }
+ .maldigestar dd { margin: 0 0 .35rem; min-width: 0; }
+ .maldigestar code { overflow-wrap: anywhere; }
+ @media (min-width: 700px) {
+   .maldigestar { grid-template-columns: max-content minmax(0, 1fr); }
+   .maldigestar dd { margin: 0; }
+ }
  .mallista button { min-height: 44px; }
  .malbekraftelse { flex-basis: 100%; min-height: 44px; }
  .automatik { padding: .7rem 1rem; box-shadow: none; }
