@@ -1,6 +1,22 @@
 # Backa produktionsbytet
 
-Använd Bash-sessionen från körlistan. Vid avbrott, [läs in tillståndet igen](produktionsbyte.md#1-spara-det-som-kör).
+Använd Bash-sessionen från körlistan.
+
+## Återuppta efter ett SSH-avbrott
+
+Om SSH bryts, öppna en ny Bash-session. Använd sökvägen som steget skrev ut. Tillståndsfilen har läge `600`.
+Fel ägare, läge eller filtyp betyder att du ska utreda filen innan du läser in den. Kontrollera aktuell drift innan du fortsätter.
+
+```bash
+stopp() { printf 'STOPP. %s\n' "$*" >&2 && return 1; }
+cd ~/svk-short
+umask 077
+unset SVKY_IMAGE SVKY_PROD_TARGETS_DIR SVKY_STAGING_TARGETS_DIR COMPOSE_FILE COMPOSE_PROJECT_NAME
+read -rp 'Reservkatalog: ' reserv
+test ! -L "$reserv/tillstand.sh" &&
+    test "$(stat -c '%a:%u' "$reserv/tillstand.sh")" = "600:$(id -u)" &&
+    source "$reserv/tillstand.sh" || stopp 'Kontrollera tillståndsfilen.'
+```
 
 ## Backa driftkoden
 
@@ -108,3 +124,9 @@ docker inspect -f '{{.Image}}' "$("${prod[@]}" ps -q caddy)" | diff - <(printf '
 ```
 
 Om diffen visar fel image-ID, rätta återgången. Upprepa kontrollerna för båda HTTPS-värdarna och kortlänken.
+Läs om Caddys ID före ett nytt försök. Ett tomt ID betyder att Caddy saknas eller står stilla.
+
+```bash
+caddy_id=$("${prod[@]}" ps -q caddy) && test -n "$caddy_id" &&
+    caddy_forprov=0 && spara_tillstand || stopp 'Kunde inte spara Caddys nya container-ID.'
+```

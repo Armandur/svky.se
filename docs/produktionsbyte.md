@@ -20,7 +20,11 @@ Planera ett kort avbrott i steg 6 när Compose återskapar Caddy. Det steget på
    do
        command -v "$verktyg" || { stopp "Verktyget saknas: $verktyg"; break; }
    done
-   docker compose version --short
+   composeversion=$(docker compose version --short) &&
+       composeversion=${composeversion#v} && printf '%s\n' "$composeversion" &&
+       [[ "$composeversion" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] &&
+       test "$(printf '%s\n' 5.5.0 "$composeversion" | sort -V | head -n 1)" = 5.5.0 ||
+       stopp 'Compose kräver minst 5.5.0. Fråga driftansvarig.'
    gitlage=$(git status --short --untracked-files=no) && test -z "$gitlage" || stopp "Kontrollera Git: $gitlage"
    reserv=$(mktemp -d "$HOME/svky-fore-byte.XXXXXX")
    printf '%s\n' "$reserv"
@@ -52,6 +56,10 @@ Planera ett kort avbrott i steg 6 när Compose återskapar Caddy. Det steget på
    grep -xF '/data volume svk-short_caddy_data' "$reserv/caddy-volymer" || stopp 'Fel certifikatvolym på /data.'
    grep -xF '/config volume svk-short_caddy_config' "$reserv/caddy-volymer" || stopp 'Fel konfigurationsvolym på /config.'
    docker exec "$caddy_id" caddy version | tee "$reserv/caddy-version"
+   read -r caddyversion _ < "$reserv/caddy-version" &&
+       [[ "$caddyversion" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] &&
+       test "$(printf '%s\n' v2.11.4 "$caddyversion" | sort -V | tail -n 1)" = v2.11.4 ||
+       stopp 'Körande Caddy är nyare än 2.11.4 eller saknar giltigt versionsbesked.'
    sqlite3 -readonly data/links.db 'SELECT version FROM schema_version ORDER BY version' | tee "$reserv/schema-fore"
    test -s "$reserv/schema-fore" || stopp 'Schemalistan är tom.'
    stat -c '%u:%g' data/links.db > "$reserv/db-agare"
@@ -71,6 +79,16 @@ Planera ett kort avbrott i steg 6 när Compose återskapar Caddy. Det steget på
        curl -fsS -o /dev/null -w '%{http_code}\n%header{location}\n' "https://svky.se/$kortkod" |
            diff - <(printf '302\n%s\n' "$kortmal") || stopp 'Kortlänken ger fel status eller Location.'
    }
+   kontrollera_dbratt() {
+       local fil
+       stat -Lc '%A %n' data | grep -E '^d.{8}[xt] ' ||
+           { stopp 'data kräver x för other. Kör sudo chmod o+x data.'; return 1; }
+       for fil in data/links.db{,-wal,-shm}; do
+           test -f "$fil" || { stopp "$fil saknas. Kontrollera TJANS_PUBLICERING och WAL."; return 1; }
+           stat -Lc '%A %n' "$fil" | grep -E '^.{7}r' ||
+               { stopp "$fil kräver r för other. Kör sudo chmod o+r $fil."; return 1; }
+       done
+   }
    spara_tillstand() {
        local fil namn
        fil=$(mktemp "$reserv/tillstand.XXXXXX") || { stopp 'Kunde inte skapa tillståndsfilen.'; return 1; }
@@ -78,7 +96,7 @@ Planera ett kort avbrott i steg 6 när Compose återskapar Caddy. Det steget på
            for namn in reserv prod staging kortkod kortmal samling commit kandidat caddy_id app_id staging_id ny_caddy caddy_forprov bibel; do
                declare -p "$namn" 2>/dev/null || continue
            done
-           declare -f stopp kortlank spara_tillstand
+           declare -f stopp kortlank kontrollera_dbratt spara_tillstand
        } > "$fil" && mv -f "$fil" "$reserv/tillstand.sh" || stopp 'Kunde inte spara tillståndet.'
    }
    spara_tillstand
@@ -88,19 +106,7 @@ Planera ett kort avbrott i steg 6 när Compose återskapar Caddy. Det steget på
 
    En diff visar fel status eller Location. Samlingen ska ge `200`. Kontrollera även att sidan visar rätt samling.
 
-Om SSH bryts, öppna en ny Bash-session. Använd sökvägen som steget skrev ut. Tillståndsfilen har läge `600`.
-Fel ägare, läge eller filtyp betyder att du ska utreda filen innan du läser in den. Kontrollera aktuell drift innan du fortsätter.
-
-```bash
-stopp() { printf 'STOPP. %s\n' "$*" >&2 && return 1; }
-cd ~/svk-short
-umask 077
-unset SVKY_IMAGE SVKY_PROD_TARGETS_DIR SVKY_STAGING_TARGETS_DIR COMPOSE_FILE COMPOSE_PROJECT_NAME
-read -rp 'Reservkatalog: ' reserv
-test ! -L "$reserv/tillstand.sh" &&
-    test "$(stat -c '%a:%u' "$reserv/tillstand.sh")" = "600:$(id -u)" &&
-    source "$reserv/tillstand.sh" || stopp 'Kontrollera tillståndsfilen.'
-```
+Om SSH bryts, [läs in tillståndet i en ny Bash-session](produktionsbyte-backa.md#återuppta-efter-ett-ssh-avbrott).
 
 **Backväg.** Avbryt om någon kontroll faller. Produktionen kör vidare. Behåll kopiorna åtkomstskyddade inför nästa försök.
 
@@ -182,7 +188,7 @@ test ! -L "$reserv/tillstand.sh" &&
    drift/svky-promotera.sh
    ```
 
-   `AVBRUTET` eller felkod stoppar steget. Om staging har fel Compose-hash, börja med att kontrollera stagingcontainern.
+   `AVBRUTET` eller felkod stoppar steget. Kontrollera stagingcontainern om Compose-hashen avviker.
    En timerkapplöpning har tidigare lämnat staging utan `TJANS_PUBLICERING=1`. Läs värdet i containern och kontrollera WAL.
 
    ```bash
@@ -190,10 +196,11 @@ test ! -L "$reserv/tillstand.sh" &&
    "${staging[@]}" exec -T svky ls -l /app/data/links.db-{wal,shm}
    ```
 
-   Tomt värde, annat än `1` eller saknade sidofiler betyder fel. Återskapa då bara stagingappen och prova staging igen.
+   Tomt värde, annat än `1` eller saknade sidofiler betyder fel. Återskapa då bara stagingappen.
+   Gör samma sak vid hashfel efter en Compose-uppgradering. Prova staging igen före nästa steg.
 
    ```bash
-   "${staging[@]}" up -d --no-deps --no-build --pull never svky
+   "${staging[@]}" up -d --force-recreate --no-deps --no-build --pull never svky
    staging_id=$("${staging[@]}" ps -q svky)
    docker inspect -f '{{.Config.Image}}' "$staging_id" | diff - <(printf '%s\n' "$kandidat")
    spara_tillstand
@@ -216,34 +223,34 @@ test ! -L "$reserv/tillstand.sh" &&
 4. Kör appens uppstart på kopian. Prova att skriva en länk och en samling med båda appversionerna.
    Fel vid initiering, skrivning eller återläsning ger felkod. Båda körningarna ska visa `Skrivprov OK`.
 
-   ```bash
-   migreringsprov() {
-       docker run --rm -i --pull never --network none --read-only --user "$(id -u):$(id -g)" \
-           -e DATABASE_PATH=/prov/links.db -v "$prov:/prov" --entrypoint python "$1" -B - "$2" <<'PY'
-   import sys
-   from app.database import get_db, init_db
-   init_db()
-   suffix = sys.argv[1]
-   link = "korlisteprov-lank-" + suffix
-   bundle = "korlisteprov-samling-" + suffix
-   with get_db() as db:
-       db.execute("INSERT INTO links(code, target_url) VALUES (?, ?)", (link, "https://example.org/"))
-       db.execute("INSERT INTO bundles(code, name) VALUES (?, ?)", (bundle, "Körlisteprov"))
-   with get_db() as db:
-       assert db.execute("SELECT target_url FROM links WHERE code=?", (link,)).fetchone()[0] == "https://example.org/"
-       assert db.execute("SELECT name FROM bundles WHERE code=?", (bundle,)).fetchone()[0] == "Körlisteprov"
-   print("Skrivprov OK")
-   PY
-   }
-   migreringsprov "$kandidat" ny
-   migreringsprov "$(cat "$reserv/app-digest")" gammal
-   sqlite3 -readonly "$prov/links.db" 'SELECT version FROM schema_version ORDER BY version' | tee "$reserv/schema-provat"
-   grep -xE '17|18|19' "$reserv/schema-provat" | diff - <(printf '17\n18\n19\n')
-   sqlite3 -readonly "$prov/links.db" 'PRAGMA integrity_check'
-   ```
+```bash
+migreringsprov() {
+    docker run --rm -i --pull never --network none --read-only --user "$(id -u):$(id -g)" \
+        -e DATABASE_PATH=/prov/links.db -v "$prov:/prov" --entrypoint python "$1" -B - "$2" <<'PY'
+import sys
+from app.database import get_db, init_db
+init_db()
+suffix = sys.argv[1]
+link = "korlisteprov-lank-" + suffix
+bundle = "korlisteprov-samling-" + suffix
+with get_db() as db:
+    db.execute("INSERT INTO links(code, target_url) VALUES (?, ?)", (link, "https://example.org/"))
+    db.execute("INSERT INTO bundles(code, name) VALUES (?, ?)", (bundle, "Körlisteprov"))
+with get_db() as db:
+    assert db.execute("SELECT target_url FROM links WHERE code=?", (link,)).fetchone()[0] == "https://example.org/"
+    assert db.execute("SELECT name FROM bundles WHERE code=?", (bundle,)).fetchone()[0] == "Körlisteprov"
+print("Skrivprov OK")
+PY
+}
+migreringsprov "$kandidat" ny &&
+    migreringsprov "$(cat "$reserv/app-digest")" gammal &&
+    (sqlite3 -readonly "$prov/links.db" 'SELECT version FROM schema_version ORDER BY version' | tee "$reserv/schema-provat") &&
+    (grep -xE '17|18|19' "$reserv/schema-provat" | diff - <(printf '17\n18\n19\n')) &&
+    (sqlite3 -readonly "$prov/links.db" 'PRAGMA integrity_check' | grep -x ok) || stopp 'Migreringsprovet föll.'
+```
 
-   Saknat migrationsnummer eller annat än `ok` stoppar bytet. Migration 17 fyller namnkatalogen och skyddar namn med triggers.
-   Migration 18 skapar revision 0. Migration 19 lägger till tjänsternas admin- och historiktabeller.
+Saknat migrationsnummer eller annat än `ok` stoppar bytet. Migration 17 fyller namnkatalogen och skyddar namn med triggers.
+Migration 18 skapar revision 0. Migration 19 lägger till tjänsternas admin- och historiktabeller.
 
 **Backväg.** Avbryt vid fel. Kopian påverkar aldrig produktionsdatabasen. Behåll den privat tills du utrett felet.
 Starta stagingtimern igen om driftkod och staging är i fas.
@@ -282,17 +289,17 @@ kortlank
 curl -fsS -o /dev/null -w '%{http_code}\n' "https://svky.se/$samling"
 docker exec "$app_id" printenv TJANS_PUBLICERING | grep -x 1 || stopp 'Produktionsappen saknar TJANS_PUBLICERING=1.'
 docker exec "$app_id" ls -l /app/data/links.db-{wal,shm}
-stat -c '%A %n' data data/links.db{,-wal,-shm}
+kontrollera_dbratt
 ```
 
 Kräv `TJANS_PUBLICERING=1` och båda sidofilerna. Compose kör publiceraren som root med `cap_drop: [ALL]`.
 Kontrollera `x` för other på `data` och `r` för other på alla tre databasfiler.
-Vid saknade rättigheter visar sista gruppen i `stat` ett streck på motsvarande plats. Rätta och kontrollera igen.
+Kontrollen ger `STOPP` med filnamn och chmod-kommando om en rättighet saknas. Rätta och kontrollera igen.
 
 ```bash
 sudo chmod o+x data
 sudo chmod o+r data/links.db{,-wal,-shm}
-stat -c '%A %n' data data/links.db{,-wal,-shm}
+kontrollera_dbratt
 ```
 
 SQLite skapar nya sidofiler vid omstart. Kör rättighetskontrollen efter omstart eller återläsning.
@@ -307,7 +314,7 @@ systemctl is-active svky-staging-uppdatera.timer
 
 ## 6. Byt Caddy och starta publiceraren
 
-1. Kontrollera att Caddy fortfarande har samma ID som före appbytet. Kontrollera effektiva monteringar före avbrottet.
+1. Kontrollera att Caddy fortfarande har samma ID som före appbytet och att appen kör kandidatens digest.
    En saknad socketmontering, fel registerkatalog eller avvikande certifikatvolym stoppar steget.
    Behåll `svk-short_caddy_data` och `svk-short_caddy_config`.
    Ett streck på läspositionen för other innebär att publiceraren saknar läsrätt till Caddyfile. Rätta med `chmod o+r Caddyfile`.
@@ -317,6 +324,9 @@ systemctl is-active svky-staging-uppdatera.timer
    ny_caddy=caddy:2.11.4-alpine@sha256:6aeddd44c3078b0f9a35206472a11420648a79c184603ef95957d0a20044cb2b
    caddy_forprov=0
    test -n "$caddy_id" && test "$("${prod[@]}" ps -q caddy)" = "$caddy_id" &&
+       test -n "$kandidat" && test -n "$app_id" && test "$("${prod[@]}" ps -q svky)" = "$app_id" &&
+       (docker inspect -f '{{.State.Running}} {{.Config.Image}}' "$app_id" | grep -xF "true $kandidat") &&
+       kontrollera_dbratt &&
        (stat -c '%A %n' Caddyfile | grep -E '^.{7}r') &&
        ("${prod[@]}" config --format json | jq -e --arg image "$ny_caddy" '
        . as $c | .name == "svk-short" and
@@ -335,7 +345,7 @@ systemctl is-active svky-staging-uppdatera.timer
        chmod o+x "$mal" && chmod o+r "$mal/mal.json" &&
        caddy_forprov=1 && spara_tillstand || {
            caddy_forprov=0
-           stopp 'Kontrollera Caddy, monteringar och målregistret.'
+           stopp 'Kontrollera kandidatdigest, databasrättigheter, Caddy och målregistret.'
        }
    ```
 
@@ -382,11 +392,12 @@ systemctl is-active svky-staging-uppdatera.timer
 
 4. Starta publiceraren. Vänta högst 30 sekunder på status via appens montering.
    Om filen fortfarande saknas eller visar fel revision eller felmeddelande får du `STOPP`.
+   Vid `unable to open database file` i publicerarens logg, följ rättighetskontrollen i steg 5.
 
    ```bash
    statusprov='.onskad_revision == 0 and .tillampad_revision == 0 and .aktiva_vagar == [] and .mal == {} and .fel == []
        and (now - (.kontrollerad | sub("\\.[0-9]+\\+00:00$"; "Z") | sub("\\+00:00$"; "Z") | fromdateiso8601) < 60)'
-   "${prod[@]}" up -d --no-deps --no-build publicerare &&
+   if "${prod[@]}" up -d --no-deps --no-build publicerare &&
        timeout 30 bash -o pipefail -c '
            prov=$1
            shift
@@ -395,9 +406,15 @@ systemctl is-active svky-staging-uppdatera.timer
                sleep 1
            done
            echo "Tom revision OK."
-       ' _ "$statusprov" "${prod[@]}" || stopp 'Publiceraren tillämpade inte tom revision inom 30 sekunder.'
-   kortlank
+       ' _ "$statusprov" "${prod[@]}"
+   then
+       kortlank
+   else
+       stopp 'Tom revision uteblev. Läs publicerarens logg och sök efter unable to open database file. Vid filfel, kör sudo chmod o+x data och sudo chmod o+r data/links.db{,-wal,-shm}.'
+   fi
    ```
+
+   Läs loggen med `"${prod[@]}" logs --tail=40 publicerare`.
 
 **Backväg.** Följ [Caddys backväg](produktionsbyte-backa.md#backa-caddy) vid fel i bytet eller publiceraren.
 
@@ -425,25 +442,25 @@ systemctl is-active svky-staging-uppdatera.timer
    Kontrollera första versen och en färsk `checked_at` som ligger efter denna start.
    Vid `PermissionError` för källfilerna, ge other läsrätt på `feed.py` och läs- och sökrätt under `widget/`.
 
-   ```bash
-   starttid=$(date -u +%s)
-   bibel=(docker compose -f bibelord-rss/compose.prod.yml)
-   spara_tillstand && "${bibel[@]}" up -d --build || stopp 'Bibelord startade inte.'
-   "${bibel[@]}" exec -T bibelord-rss python -c '
-   import json, sys, urllib.request, xml.etree.ElementTree as ET
-   from datetime import datetime
-   from pathlib import Path
-   base = "http://127.0.0.1:8080"
-   assert urllib.request.urlopen(base + "/healthz", timeout=5).status == 200
-   rss = urllib.request.urlopen(base + "/rss.xml", timeout=5)
-   assert rss.status == 200 and len(ET.parse(rss).findall("./channel/item")) == 1
-   entry = json.loads(Path("/data/verse.json").read_text())
-   assert datetime.fromisoformat(entry["checked_at"]).timestamp() >= int(sys.argv[1])
-   print(entry["checked_at"], entry["verse"]["reference"])
-   ' "$starttid"
-   ```
+```bash
+starttid=$(date -u +%s)
+bibel=(docker compose -f bibelord-rss/compose.prod.yml)
+spara_tillstand && "${bibel[@]}" up -d --build &&
+    "${bibel[@]}" exec -T bibelord-rss python -c '
+import json, sys, urllib.request, xml.etree.ElementTree as ET
+from datetime import datetime
+from pathlib import Path
+base = "http://127.0.0.1:8080"
+assert urllib.request.urlopen(base + "/healthz", timeout=5).status == 200
+rss = urllib.request.urlopen(base + "/rss.xml", timeout=5)
+assert rss.status == 200 and len(ET.parse(rss).findall("./channel/item")) == 1
+entry = json.loads(Path("/data/verse.json").read_text())
+assert datetime.fromisoformat(entry["checked_at"]).timestamp() >= int(sys.argv[1])
+print(entry["checked_at"], entry["verse"]["reference"])
+' "$starttid" || stopp 'Bibelord saknar en färsk vers eller svarar inte.'
+```
 
-   Om provet faller, läs `"${bibel[@]}" logs --tail=40 bibelord-rss`. Vid 401 eller 403, kontrollera nyckeln med källägaren.
+Om provet faller, läs `"${bibel[@]}" logs --tail=40 bibelord-rss`. Vid 401 eller 403, kontrollera nyckeln med källägaren.
 
 3. Godkänn `bibelord-rss` i **Tjänstemål i produktion** i driftytan. Kräv ett lyckat kvitto i samma sektion.
    Kontrollera sedan friskt mål i [produktionsadmin](https://svky.se/admin/tjanster). Skapa och förhandsvisa prefixet `bibelord`.
