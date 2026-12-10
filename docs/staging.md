@@ -146,6 +146,12 @@ mig), inte egna. Se `~/workspace/infraparm/kapitel/07-notifieringar.md`.
 och kräver ingen handpåläggning. En kanal som mest bär bra nyheter slutar man
 öppna.
 
+## Bibelord på staging
+
+Bibelord kör en egen GHCR-image. Drift hämtar imagen med den digest som stagingfilen anger.
+Följ [stagingstegen för Bibelord](tjansteproxy.md#bibelord-på-staging-efter-separat-klartecken) för den första starten.
+Följ [rutinen för digestbyte](../bibelord-rss/README.md#byt-digest) vid senare byten.
+
 ## Att ta en provad version vidare till produktion
 
 Följ [produktionskörlistan](produktionsbyte.md) inför det första bytet för tjänstevägar och Bibelord.

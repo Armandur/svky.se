@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -8,6 +9,8 @@ from pathlib import Path
 from xml.etree import ElementTree as ET
 
 import pytest
+
+from drift.tjansteproxy import driftmal
 
 _ROT = Path(__file__).resolve().parents[1]
 _BIBELORD = _ROT / "bibelord-rss"
@@ -36,37 +39,57 @@ def test_git_ignorerar_driftens_malregister(register):
 
 
 @_KOMPOSEPROV
-def test_bibelord_prod_compose_matchar_stagingkontraktet():
-    def config(fil, *projekt):
+def test_bibelord_prod_compose_matchar_stagingkontraktet(tmp_path):
+    def config(fil, *flaggor, projekt=None):
         miljo = {**os.environ, "SVKY_IMAGE": "svky:syntetisk"}
         miljo.pop("COMPOSE_PROJECT_NAME", None)
         return json.loads(
             _kor(
                 "docker",
                 "compose",
-                *projekt,
+                *(("-p", projekt) if projekt else ()),
                 "--env-file",
                 "/dev/null",
                 "-f",
                 str(fil),
                 "config",
-                "--no-env-resolution",
+                *flaggor,
                 "--format",
                 "json",
                 env=miljo,
             )
         )
 
-    prod = config(_BIBELORD / _PROD)
-    staging = config(_BIBELORD / "compose.staging.yml")
-    appstack = config(_ROT / "docker-compose.yml", "-p", "svk-short")
+    for composefil, envnamn in ((_PROD, ".env.prod"), ("compose.staging.yml", ".env")):
+        shutil.copyfile(_BIBELORD / composefil, tmp_path / composefil)
+        (tmp_path / envnamn).write_text(f"SVK_WEBAPI_KEY=syntetisk-{envnamn}\n")
+    prod = config(tmp_path / _PROD)
+    staging = config(tmp_path / "compose.staging.yml")
+    appstack = config(_ROT / "docker-compose.yml", "--no-env-resolution", projekt="svk-short")
     tjanst = prod["services"][_MAL]
     motsvarighet = staging["services"][_MAL]
-    assert prod["name"] != staging["name"]
-    assert prod["volumes"]["verses"]["name"] != staging["volumes"]["verses"]["name"]
-    (envfil,) = tjanst["env_file"]
-    assert envfil["path"] == str(_BIBELORD / ".env.prod")
-    assert envfil.get("required", True) is True
+    for stack, composefil, projekt, envnamn, malnat in (
+        (prod, _PROD, "svky-prod-bibelord", ".env.prod", "svk-short_tjanster"),
+        (
+            staging,
+            "compose.staging.yml",
+            "svky-staging-bibelord",
+            ".env",
+            "svky-staging_tjanster",
+        ),
+    ):
+        service = stack["services"][_MAL]
+        assert re.fullmatch(r"ghcr\.io/armandur/bibelord-rss@sha256:[0-9a-f]{64}", service["image"])
+        assert "build" not in service
+        assert stack["name"] == projekt
+        assert stack["volumes"]["verses"]["name"] == f"{projekt}_verses"
+        assert stack["networks"]["tjanster"]["name"] == malnat
+        assert stack["networks"]["tjanster"]["external"] is True
+        olost = config(tmp_path / composefil, "--no-env-resolution")
+        (envfil,) = olost["services"][_MAL]["env_file"]
+        assert envfil["path"] == str(tmp_path / envnamn)
+        assert envfil.get("required", True) is True
+        assert service["environment"]["SVK_WEBAPI_KEY"] == f"syntetisk-{envnamn}"
     assert not tjanst.get("ports")
     assert tjanst["labels"]["se.svky.mal.halsovag"] == "/healthz"
     assert tjanst["labels"]["se.svky.mal.port"] == "8080"
@@ -90,35 +113,23 @@ def test_bibelord_prod_compose_matchar_stagingkontraktet():
 
 
 @_KOMPOSEPROV
-def test_bibelord_prod_bevarar_vers_och_undantar_env_fran_byggkontext(tmp_path):
-    kontext = tmp_path / "bibelord"
-    shutil.copytree(_BIBELORD, kontext, ignore=shutil.ignore_patterns(".env*", "__pycache__"))
-    envfil = kontext / ".env.prod"
+def test_bibelord_prod_bevarar_vers_och_upptacks_med_imagens_etiketter(tmp_path):
+    composefil = tmp_path / _PROD
+    shutil.copyfile(_BIBELORD / _PROD, composefil)
+    envfil = tmp_path / ".env.prod"
     envfil.touch(mode=0o600)
     envfil.write_text("SVK_WEBAPI_KEY=syntetisk-provmiljo\n")
-    export = tmp_path / "byggkontext"
-    _kor(
-        "docker",
-        "build",
-        "--output",
-        f"type=local,dest={export}",
-        "-f",
-        "-",
-        str(kontext),
-        input="FROM scratch\nCOPY . /\n",
-    )
-    assert (export / "feed.py").is_file()
-    assert not (export / envfil.name).exists()
-
     projekt = f"svky-bibelord-prod-prov-{uuid.uuid4().hex[:8]}"
-    malnat = f"{projekt}-mal"
+    miljo = driftmal.Miljo("Bibelordsprov", projekt, str(composefil), str(envfil), "", "")
+    malnat = miljo.nat
     kalla = tmp_path / "kalla"
     kalla.mkdir()
-    provfil = kontext / "prov.compose.yml"
+    provfil = tmp_path / "prov.compose.yml"
     provfil.write_text(
         f"""
 services:
   bibelord-rss:
+    labels: !reset {{}}
     command:
       - python
       - -u
@@ -141,10 +152,12 @@ services:
 networks:
   tjanster:
     name: {malnat}
+  kallnat:
+    internal: true
 """
     )
 
-    def compose(*args):
+    def compose(*args, overstyrning=True):
         return _kor(
             "docker",
             "compose",
@@ -153,9 +166,8 @@ networks:
             "--env-file",
             "/dev/null",
             "-f",
-            str(kontext / _PROD),
-            "-f",
-            str(provfil),
+            str(composefil),
+            *(("-f", str(provfil)) if overstyrning else ()),
             *args,
         )
 
@@ -214,11 +226,32 @@ networks:
 
     _kor("docker", "network", "create", "--internal", malnat)
     try:
-        compose("up", "--pull", "never", "--build", "-d")
+        ursprung = json.loads(compose("config", "--format", "json", overstyrning=False))
+        etiketter = ursprung["services"][_MAL]["labels"]
+        provstack = json.loads(compose("config", "--format", "json"))
+        assert not provstack["services"][_MAL].get("labels")
+        compose("pull", _MAL)
+        compose("up", "--pull", "never", "--no-build", "-d")
         gammal_id = compose("ps", "-q", _MAL).strip()
         (container,) = json.loads(_kor("docker", "inspect", gammal_id))
         assert not container["HostConfig"]["PortBindings"]
         assert set(container["NetworkSettings"]["Networks"]) == {malnat, f"{projekt}_kallnat"}
+        (image,) = json.loads(_kor("docker", "image", "inspect", container["Image"]))
+        assert {
+            nyckel: varde
+            for nyckel, varde in container["Config"]["Labels"].items()
+            if nyckel.startswith(driftmal.ETIKETT)
+        } == {
+            nyckel: varde
+            for nyckel, varde in image["Config"]["Labels"].items()
+            if nyckel.startswith(driftmal.ETIKETT)
+        }
+        assert driftmal._upptack(miljo) == {
+            _MAL: {
+                "container": gammal_id,
+                "mal": driftmal.asdict(driftmal._mal_fran_etiketter(etiketter)),
+            }
+        }
         vanta(lambda: svar("/healthz"), lambda s: s[0] == 200)
         assert svar("/rss.xml")[0] == 503
 
@@ -242,6 +275,6 @@ networks:
         assert "syntetisk-provmiljo" not in logg()
     finally:
         try:
-            compose("down", "-v", "--rmi", "local")
+            compose("down", "-v")
         finally:
             _kor("docker", "network", "rm", malnat)
