@@ -9,20 +9,61 @@ import re
 import stat
 import subprocess
 from contextlib import ExitStack, contextmanager, suppress
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
 from drift.tjansteproxy.regler import MAL_ID, Mal, tolka_malregister
 
-NAT = "svky-staging_tjanster"
-PUBLICERARE = "svky-staging-publicerare-1"
+
+@dataclass(frozen=True)
+class Miljo:
+    namn: str
+    projekt: str
+    composefil: str
+    envfil: str
+    lagesnyckel: str
+    resultat: str
+
+    @property
+    def nat(self) -> str:
+        return f"{self.projekt}_tjanster"
+
+
+STAGING = Miljo(
+    "Staging",
+    "svky-staging",
+    "docker-compose.staging.yml",
+    ".env.staging",
+    "tjanstemal",
+    "tjanstemal-resultat.json",
+)
+PRODUKTION = Miljo(
+    "Produktion",
+    "svk-short",
+    "docker-compose.yml",
+    ".env",
+    "tjanstemal_produktion",
+    "tjanstemal-produktion-resultat.json",
+)
+MILJOER = (STAGING, PRODUKTION)
+PUBLICERARE = "publicerare"
 ETIKETT = "se.svky.mal."
 REGISTER = "mal.json"
-RESULTAT = "tjanstemal-resultat.json"
-OPERATIONER = ("godkann-mal", "aterkalla-mal")
+OPERATIONER = {
+    "godkann-mal": STAGING,
+    "aterkalla-mal": STAGING,
+    "godkann-mal-produktion": PRODUKTION,
+    "aterkalla-mal-produktion": PRODUKTION,
+}
+SAMLINGAR = {"samla": STAGING, "samla-produktion": PRODUKTION}
+MAX_ALDER_S = 300
 FILLASNING = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+
+
+class PublicerareSaknas(ValueError):
+    pass
 
 
 def _docker(*argument):
@@ -30,28 +71,76 @@ def _docker(*argument):
     return json.loads(svar.stdout)
 
 
-def _registerkatalog() -> Path:
+def _forvantad_registerkatalog(miljo: Miljo) -> Path:
     try:
-        [container] = _docker("inspect", "--type", "container", PUBLICERARE)
-    except (subprocess.SubprocessError, OSError, ValueError) as fel:
-        raise ValueError("Kunde inte hitta stagingpubliceraren. Kör den?") from fel
+        config = _docker(
+            "compose",
+            "-p",
+            miljo.projekt,
+            "-f",
+            miljo.composefil,
+            "--env-file",
+            miljo.envfil,
+            "config",
+            "--no-env-resolution",
+            "--format",
+            "json",
+            PUBLICERARE,
+        )
+        [montering] = [
+            volym
+            for volym in config["services"][PUBLICERARE]["volumes"]
+            if volym["target"] == "/mal"
+        ]
+        if montering["type"] == "bind" and montering.get("read_only") is True:
+            kalla = Path(montering["source"])
+            if kalla.is_absolute():
+                return kalla
+    except (subprocess.SubprocessError, OSError, ValueError, KeyError, TypeError):
+        pass
+    # Compose-utdata och fel kan innehålla värden från miljöfilen.
+    raise ValueError(f"{miljo.namn} saknar en giltig registerkälla i Compose.")
+
+
+def _registerkatalog(miljo: Miljo) -> Path:
+    try:
+        [container] = _docker("inspect", "--type", "container", f"{miljo.projekt}-{PUBLICERARE}-1")
+    except (subprocess.SubprocessError, OSError, ValueError):
+        raise PublicerareSaknas(f"{miljo.namn} har ingen tillgänglig publicerare.") from None
     if not container["State"]["Running"]:
-        raise ValueError("Stagingpubliceraren kör inte.")
+        raise PublicerareSaknas(f"Publiceraren kör inte i {miljo.namn.lower()}.")
     etiketter = container["Config"].get("Labels") or {}
     if (
-        etiketter.get("com.docker.compose.project") != "svky-staging"
-        or etiketter.get("com.docker.compose.service") != "publicerare"
+        etiketter.get("com.docker.compose.project") != miljo.projekt
+        or etiketter.get("com.docker.compose.service") != PUBLICERARE
     ):
-        raise ValueError("Containern är inte stagingpubliceraren.")
+        raise ValueError(f"Publiceraren har fel Compose-etiketter för {miljo.namn.lower()}.")
+    andra_miljon = PRODUKTION if miljo == STAGING else STAGING
+    natverk = container["NetworkSettings"]["Networks"]
+    if miljo.nat not in natverk or andra_miljon.nat in natverk:
+        raise ValueError(f"Publiceraren har fel målnät för {miljo.namn.lower()}.")
+    forvantad = _forvantad_registerkatalog(miljo)
+    annan = _forvantad_registerkatalog(andra_miljon)
+    try:
+        delad = forvantad == annan or (
+            forvantad.exists() and annan.exists() and forvantad.samefile(annan)
+        )
+    except OSError:
+        raise ValueError("Kunde inte jämföra miljöernas registerkataloger.") from None
+    if delad:
+        raise ValueError("Staging och produktion behöver varsin registerkatalog.")
     for monterad in container["Mounts"]:
         if (
             monterad.get("Destination") == "/mal"
             and monterad.get("Type") == "bind"
             and monterad.get("RW") is False
-            and Path(monterad["Source"]).is_absolute()
         ):
-            return Path(monterad["Source"])
-    raise ValueError("Stagingpubliceraren saknar skrivskyddad registerkatalog på /mal.")
+            if Path(monterad["Source"]) != forvantad:
+                raise ValueError(
+                    f"Publiceraren använder fel registerkatalog för {miljo.namn.lower()}."
+                )
+            return forvantad
+    raise ValueError(f"{miljo.namn} saknar en skrivskyddad registerkatalog på /mal.")
 
 
 @contextmanager
@@ -61,10 +150,13 @@ def _oppna_katalog(sokvag: Path):
     flaggor = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     fd = os.open("/", flaggor)
     try:
-        for delnamn in sokvag.parts[1:]:
-            ny = os.open(delnamn, flaggor, dir_fd=fd)
-            os.close(fd)
-            fd = ny
+        try:
+            for delnamn in sokvag.parts[1:]:
+                ny = os.open(delnamn, flaggor, dir_fd=fd)
+                os.close(fd)
+                fd = ny
+        except OSError:
+            raise OSError("Kunde inte öppna katalogen.") from None
         yield fd
     finally:
         os.close(fd)
@@ -131,17 +223,17 @@ def _mal_fran_etiketter(etiketter: dict) -> Mal:
     )
 
 
-def _upptack() -> dict:
+def _upptack(miljo: Miljo) -> dict:
     try:
-        [nat] = _docker("network", "inspect", NAT)
+        [nat] = _docker("network", "inspect", miljo.nat)
         idn = list((nat.get("Containers") or {}).keys())
         containrar = _docker("inspect", "--type", "container", *idn) if idn else []
     except (subprocess.SubprocessError, OSError, ValueError) as fel:
-        raise ValueError("Kunde inte läsa containrar på stagingens tjänstenät.") from fel
+        raise ValueError(f"Kunde inte läsa tjänstenätet för {miljo.namn.lower()}.") from fel
     anslutna = []
     namn_agare = {}
     for container in containrar:
-        anslutning = container["NetworkSettings"]["Networks"].get(NAT)
+        anslutning = container["NetworkSettings"]["Networks"].get(miljo.nat)
         if not container["State"]["Running"] or not anslutning:
             continue
         anslutna.append(container)
@@ -170,19 +262,22 @@ def _upptack() -> dict:
     return upptackta
 
 
-def samla(tillstand: Path) -> dict:
+def samla(tillstand: Path, miljo: Miljo) -> dict:
     data = {}
     try:
-        data["upptackta"] = _upptack()
-    except ValueError as fel:
-        data["upptacktsfel"] = str(fel)
-    try:
-        with _oppna_katalog(_registerkatalog()) as katalog:
+        with _oppna_katalog(_registerkatalog(miljo)) as katalog:
             data["godkanda"] = _las_register(katalog)
+    except PublicerareSaknas as fel:
+        data["publicerare_saknas"] = str(fel)
     except (OSError, ValueError) as fel:
         data["registerfel"] = f"Kunde inte läsa målregistret. {fel}"
+    if miljo == STAGING or "publicerare_saknas" not in data:
+        try:
+            data["upptackta"] = _upptack(miljo)
+        except ValueError as fel:
+            data["upptacktsfel"] = str(fel)
     try:
-        data["resultat"] = json.loads((tillstand / RESULTAT).read_text())
+        data["resultat"] = json.loads((tillstand / miljo.resultat).read_text())
     except FileNotFoundError:
         pass
     except (OSError, ValueError):
@@ -206,27 +301,35 @@ def _las_markor(markor: Path) -> tuple[str, int]:
     return mal_id, egenskaper.st_mtime_ns
 
 
-def _las_lage(fil: Path, markortid: int) -> dict:
+def _las_lage(fil: Path, markortid: int, miljo: Miljo) -> dict:
     with fil.open(encoding="utf-8") as lagefil:
         if os.fstat(lagefil.fileno()).st_mtime_ns > markortid:
             raise ValueError("Lägesfilen har ändrats. Granska målet och försök igen.")
         lage = json.load(lagefil)
-    return lage.get("tjanstemal") or {}
+    try:
+        hamtad = datetime.fromisoformat(lage["hamtad"])
+        alder = (datetime.now(UTC) - hamtad).total_seconds()
+    except (KeyError, TypeError, ValueError):
+        raise ValueError("Lägesfilen saknar en giltig tidsstämpel.") from None
+    if alder > MAX_ALDER_S:
+        raise ValueError("Lägesfilen är för gammal. Granska målet efter nästa uppdatering.")
+    return lage.get(miljo.lagesnyckel) or {}
 
 
-def _andra_register(operation: str, mal_id: str, lage: dict) -> str:
+def _andra_register(operation: str, mal_id: str, lage: dict, miljo: Miljo) -> str:
     upptackt = lage.get("upptackta", {}).get(mal_id)
     godkant = lage.get("godkanda", {}).get(mal_id)
-    if operation == "godkann-mal" and not upptackt:
+    godkann = operation.startswith("godkann-mal")
+    if godkann and not upptackt:
         raise ValueError("Målet finns inte bland upptäckta mål i lägesfilen.")
-    if operation == "aterkalla-mal" and not godkant:
+    if not godkann and not godkant:
         raise ValueError("Målet finns inte bland godkända mål i lägesfilen.")
-    with _oppna_katalog(_registerkatalog()) as katalog:
+    with _oppna_katalog(_registerkatalog(miljo)) as katalog:
         register = _las_register(katalog)
-        if operation == "godkann-mal":
+        if godkann:
             if mal_id in register:
                 raise ValueError("Målet är redan godkänt. Återkalla det först.")
-            aktuell = _upptack().get(mal_id)
+            aktuell = _upptack(miljo).get(mal_id)
             if not aktuell:
                 raise ValueError("Containern finns inte längre på tjänstenätet.")
             if aktuell.get("fel"):
@@ -248,6 +351,7 @@ def _andra_register(operation: str, mal_id: str, lage: dict) -> str:
 
 
 def kor_begaran(operation: str, markorer: Path, lagesfil: Path) -> int:
+    miljo = OPERATIONER[operation]
     tillstand = lagesfil.parent
     meddelande = {"operation": operation, "id": "", "fel": False}
     with _oppna_katalog(tillstand) as katalog, ExitStack() as resurser:
@@ -262,23 +366,23 @@ def kor_begaran(operation: str, markorer: Path, lagesfil: Path) -> int:
                 raise ValueError("Kunde inte låsa målregistret. Kontrollera låsfilen.") from fel
             mal_id, markortid = _las_markor(markorer / operation)
             meddelande["id"] = mal_id
-            lage = _las_lage(lagesfil, markortid)
-            meddelande["besked"] = _andra_register(operation, mal_id, lage)
+            lage = _las_lage(lagesfil, markortid, miljo)
+            meddelande["besked"] = _andra_register(operation, mal_id, lage, miljo)
         except (OSError, ValueError) as fel:
             meddelande.update(fel=True, besked=f"Begäran gick inte att utföra. {fel}")
         meddelande["tid"] = datetime.now(UTC).isoformat()
-        _skriv_json(katalog, RESULTAT, meddelande)
+        _skriv_json(katalog, miljo.resultat, meddelande)
     print(meddelande["besked"])
     return int(meddelande["fel"])
 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("operation", choices=("samla", *OPERATIONER))
+    parser.add_argument("operation", choices=(*SAMLINGAR, *OPERATIONER))
     args = parser.parse_args()
     lage = Path(os.environ.get("SVKY_LAGESFIL", "/var/lib/svky/lage.json"))
-    if args.operation == "samla":
-        print(json.dumps(samla(lage.parent)))
+    if args.operation in SAMLINGAR:
+        print(json.dumps(samla(lage.parent, SAMLINGAR[args.operation])))
         return 0
     markorer = Path(os.environ.get("SVKY_BEGARAN", "/var/lib/svky/begaran"))
     return kor_begaran(args.operation, markorer, lage)

@@ -50,9 +50,11 @@ Stagingappen håller en SQLite-anslutning öppen så att publiceraren kan läsa 
 
 Staging-Caddy skickar anslutningens adress till appen för rate limiting. Med Tailscale Serve kan flera besökare därför dela gräns.
 
-## Godkänn ett mål
+## Godkänn ett mål i staging eller produktion
 
-Anslut målcontainern till stagingens interna Compose-nät `svky-staging_tjanster`. Ge containern ett unikt DNS-alias på nätet.
+Anslut målcontainern till miljöns interna Compose-nät.
+Staging använder `svky-staging_tjanster`. Produktion använder `svk-short_tjanster`.
+Ge containern ett unikt DNS-alias på nätet.
 Publicera ingen värdport för målet. Välj en hälsoväg som kan svara utan inloggning.
 Ange målets uppgifter som etiketter i tjänstens Compose-fil. Följande exempel visar ett mål med två publika vägar.
 
@@ -71,16 +73,26 @@ Ge varje publik väg en fast omskrivning. Nyckeln `/` står för själva prefixe
 Ange CORS som en JSON-lista. Utelämna etiketten om tjänsten saknar resurser som behöver CORS.
 Bibelords fullständiga exempel finns i [bibelord-rss/compose.staging.yml](../bibelord-rss/compose.staging.yml).
 
-1. Starta tjänsten med `docker compose up -d` och öppna **Tjänstemål i staging** i driftytan.
+1. Starta tjänsten med `docker compose up -d` i rätt miljö.
+   Öppna **Tjänstemål i staging** eller **Tjänstemål i produktion** i driftytan.
 2. Vänta tills målet dyker upp. Samlaren läser tjänstenätet varje minut.
-3. Granska värdnamn, port och publika vägar. Klicka på **Godkänn** och läs kvittot under **Senaste begäran**.
-4. Förhandsvisa och aktivera en tjänsteväg i stagingadmin med det godkända mål-ID:t.
+3. Granska värdnamn, port och publika vägar. Klicka på **Godkänn** i staging.
+   I produktion kryssar du i rutan och klickar på **Godkänn i produktion**.
+   Läs kvittot under **Senaste begäran** i samma miljö.
+4. Förhandsvisa och aktivera en tjänsteväg i miljöns admin med det godkända mål-ID:t.
 
-Använd **Återkalla** för att ta bort ett godkännande. Publiceraren tar då bort målets vägar vid nästa avstämning.
+Använd **Återkalla** eller **Återkalla i produktion** för att ta bort ett godkännande.
+Publiceraren tar då bort målets vägar vid nästa avstämning.
 Om containern försvinner visar driftytan att den saknas. Godkännandet ligger kvar tills du återkallar det.
 Om etiketterna ändras visar ytan båda uppsättningarna. Återkalla godkännandet innan du godkänner de nya uppgifterna.
 Om du godkänner ett mål-ID igen kan en kvarstående önskad revision publicera målet på nytt.
-Jobbet kräver en körande stagingpublicerare med en skrivskyddad bindmontering på `/mal`.
+Staging och produktion har egna målregister, även när samma mål-ID finns i båda.
+Jobbet kräver en körande publicerare i rätt Compose-projekt och på rätt målnät.
+Jobbet läser förväntad registerkälla från miljöns Compose-fil och miljöfil.
+Ange stagingens register i `.env.staging` med `SVKY_STAGING_TARGETS_DIR`.
+Ange produktionens register i `.env` med `SVKY_PROD_TARGETS_DIR`.
+Publicerarens skrivskyddade bindmontering på `/mal` måste peka på den förväntade katalogen.
+Jobbet avvisar en korsad eller gemensam registerkatalog.
 Följ [körlistan för driftkoden](staging.md#driftkoden-når-servern-för-hand) före första godkännandet.
 
 Om Caddys admin-API är otillgängligt rapporterar publiceraren att den aktiva konfigurationen är okänd.

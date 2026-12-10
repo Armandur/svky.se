@@ -1,0 +1,9 @@
+[Unit]
+Description=Se efter en begäran om att återkalla ett tjänstemål i produktion
+
+[Path]
+PathExists=/var/lib/svky/begaran/aterkalla-mal-produktion
+Unit=svky-begaran-tjanstemal@aterkalla-mal-produktion.service
+
+[Install]
+WantedBy=multi-user.target

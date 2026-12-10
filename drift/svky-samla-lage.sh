@@ -60,7 +60,8 @@ begaran_lagen=""
 for e in svky-begaran-uppdatera.path svky-begaran-promotera.path \
          svky-begaran-hamta-driftkod.path svky-begaran-rulla-ut.path \
          svky-begaran-inloggningslankar.path svky-begaran-godkann-mal.path \
-         svky-begaran-aterkalla-mal.path; do
+         svky-begaran-aterkalla-mal.path svky-begaran-godkann-mal-produktion.path \
+         svky-begaran-aterkalla-mal-produktion.path; do
     lage=$(systemctl is-active "$e" 2>/dev/null)
     # Enhetens NAMN och läge, inte bara en lista över de trasiga. Vid
     # felsökning vill man se dem alla på en gång - "de andra är väl igång"
@@ -148,6 +149,7 @@ for e in svky-driftyta.service svky-samla-lage.service svky-samla-lage.timer \
          svky-begaran-rulla-ut.path svky-begaran-rulla-ut.service \
          svky-begaran-inloggningslankar.path svky-begaran-inloggningslankar.service \
          svky-begaran-godkann-mal.path svky-begaran-aterkalla-mal.path \
+         svky-begaran-godkann-mal-produktion.path svky-begaran-aterkalla-mal-produktion.path \
          svky-begaran-tjanstemal@.service; do
     _jamfor "drift/systemd/$e" "/etc/systemd/system/$e"
 done
@@ -165,6 +167,8 @@ fi
 
 tjanstemal=$(SVKY_LAGESFIL="$UT" python3 -m drift.tjansteproxy.driftmal samla) ||
     tjanstemal='{"upptacktsfel":"Samlaren kunde inte läsa tjänstemålen."}'
+tjanstemal_produktion=$(SVKY_LAGESFIL="$UT" python3 -m drift.tjansteproxy.driftmal samla-produktion) ||
+    tjanstemal_produktion='{"upptacktsfel":"Samlaren kunde inte läsa tjänstemålen i produktion."}'
 
 install -d -m 755 "$(dirname "$UT")"
 TMP=$(mktemp "$(dirname "$UT")/.lage.XXXXXX") || exit 1
@@ -181,7 +185,8 @@ cat > "$TMP" <<EOF
   "drift": {"efter": $(js "$drift_efter"), "amne": $(js "$drift_amne"), "fel": $(js "$drift_fel"), "outrullade": $(js "$drift_outrullade"), "olasbara": $(js "$drift_olasbara"),
             "commit": $(js "$drift_commit"), "utrullat": $(js "$drift_utrullat")},
   "ci": $ci,
-  "tjanstemal": $tjanstemal
+  "tjanstemal": $tjanstemal,
+  "tjanstemal_produktion": $tjanstemal_produktion
 }
 EOF
 python3 -c "import json,sys; json.load(open(sys.argv[1]))" "$TMP" || { echo "ogiltig JSON, skriver inte" >&2; rm -f "$TMP"; exit 1; }

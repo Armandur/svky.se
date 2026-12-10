@@ -354,14 +354,18 @@ cd ~/svk-short && git pull
 sudo drift/svky-rulla-ut-drift.sh
 sudo systemctl start svky-samla-lage.service
 systemctl is-active svky-driftyta.service \
-  svky-begaran-godkann-mal.path svky-begaran-aterkalla-mal.path
+  svky-begaran-godkann-mal.path svky-begaran-aterkalla-mal.path \
+  svky-begaran-godkann-mal-produktion.path svky-begaran-aterkalla-mal-produktion.path
 ```
 
 Utrullningsskriptet installerar kopian i `/usr/local/bin`.
-Det kopierar tjänstemålets två path-enheter och deras gemensamma tjänstemall.
+Det kopierar två path-enheter per miljö och deras gemensamma tjänstemall.
 Det ger registerjobbet rätt att nå markörerna i den befintliga begärankatalogen.
 Skriptet läser om systemd, aktiverar path-enheterna och startar om driftytan.
-Kontrollera att alla tre enheter är `active` innan du provar **Tjänstemål i staging**.
+Kontrollera att alla fem enheter är `active`.
+Staging behåller sina markörer och sitt senaste kvitto.
+Produktionsdelen har egna knappar, markörer och kvitton.
+Om produktionspubliceraren saknas visar driftytan det i produktionsdelen.
 
 Det finns **två knappar** för det här på driftytan:
 
