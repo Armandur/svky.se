@@ -219,3 +219,22 @@ Om provet behöver backa, inaktivera tjänsten och peka tillbaka Serve till appe
 Om källprovet misslyckas, inaktivera Bibelords prefix i admin.
 Stoppa sedan Bibelord med `docker compose -f bibelord-rss/compose.staging.yml stop`.
 Inför ett separat produktionsbeslut återstår prov på fysisk PLAYipp-spelare, stöd från källägaren, villkor för återpublicering och utsedd driftansvarig.
+
+### Bibelord i produktion
+
+[Produktionsstacken](../bibelord-rss/compose.prod.yml) använder projektet `svky-prod-bibelord` och versvolymen `svky-prod-bibelord_verses`.
+Produktions-Caddy når Bibelord på port 8080 via `svk-short_tjanster`. Bibelord saknar värdport.
+Källnätet ger utgående DNS och HTTPS till `www.svenskakyrkan.se` på port 443.
+Compose ger källnätet generell utgående trafik.
+
+Skapa `bibelord-rss/.env.prod` med filrättighet `0600` och sätt `SVK_WEBAPI_KEY` till produktionsnyckeln.
+Git och Docker undantar filen från versionshantering respektive byggkontext.
+Starta stacken från den granskade driftcommiten när produktionens målnät finns.
+
+```sh
+docker compose -f bibelord-rss/compose.prod.yml up -d --build
+```
+
+Drift godkänner `bibelord-rss` i driftytans produktionsdel. Produktionsadmin förhandsvisar och aktiverar prefixet separat.
+Kontrollera före publik aktivering att RSS ger HTTP 200 med en giltig vers.
+`/healthz` visar att processen svarar. `checked_at` i verscachen anger senaste lyckade hämtning.
