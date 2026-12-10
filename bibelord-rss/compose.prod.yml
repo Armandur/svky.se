@@ -1,7 +1,7 @@
 name: svky-prod-bibelord
 services:
   bibelord-rss:
-    image: ghcr.io/armandur/bibelord-rss@sha256:7b7a310046b087a000375315bf30591458050db507520b7301b36ee2e588f650
+    image: ghcr.io/armandur/bibelord-rss@sha256:0a83cf9ef07d3a3c0083b9acd722702b99bd15271066663becda4880c2ff5c26
     env_file: .env.prod
     networks: [tjanster, kallnat]
     labels:
