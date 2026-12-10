@@ -9,6 +9,7 @@ from pathlib import Path
 from xml.etree import ElementTree as ET
 
 import pytest
+import yaml
 
 from app.namnkatalog import reservera_tjanstenamn
 from app.tjansterevision import Tjanstevag, spara_onskad_revision
@@ -94,6 +95,7 @@ class Stack:
         if bibelord:
             mal["bibelord-rss"] = _BIBELORD
             (tmp_path / "kalla").mkdir(mode=0o755)
+        bibelord_compose = yaml.safe_load((_ROT / "bibelord-rss/compose.staging.yml").read_text())
         self.malfil.write_text(json.dumps(mal))
         self.env = {
             **os.environ,
@@ -102,6 +104,7 @@ class Stack:
             "SVKY_STAGING_CADDY_PORT": str(self.port),
             "SVKY_STAGING_TARGETS_DIR": str(self.register),
             "TJANS_PROVKATALOG": str(tmp_path),
+            "TJANS_BIBELORD_IMAGE": bibelord_compose["services"]["bibelord-rss"]["image"],
         }
 
     def compose(self, *args, check=True):
@@ -161,6 +164,8 @@ def stack(tmp_path, request):
         targets.append("bibelord-rss")
     registrerad = False
     try:
+        if bibelord:
+            stack.compose("pull", "bibelord-rss")
         stack.compose(
             "up",
             "--pull",
@@ -197,7 +202,7 @@ def stack(tmp_path, request):
         print(stack.compose("logs", "--tail", "60", check=False).stdout)
         raise
     finally:
-        stack.compose("down", "-v", check=False)
+        stack.compose("down", "-v", "--rmi", "local", check=False)
         if registrerad:
             subprocess.run(["svc", "unregister", stack.namn], check=True)
 

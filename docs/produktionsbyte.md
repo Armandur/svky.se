@@ -440,12 +440,13 @@ systemctl is-active svky-staging-uppdatera.timer
 
 2. Starta produktionsstacken. Felkod, tom cache eller RSS `503` betyder att du ska vänta med aktiveringen.
    Kontrollera första versen och en färsk `checked_at` som ligger efter denna start.
-   Vid `PermissionError` för källfilerna, ge other läsrätt på `feed.py` och läs- och sökrätt under `widget/`.
+   Om Bibelord redan kör en lokal image, [spara den före första GHCR-bytet](../bibelord-rss/README.md#första-bytet-från-en-lokalt-byggd-image).
+   Följ [Bibelords rutin för digestbyte](../bibelord-rss/README.md#byt-digest) vid senare byten.
 
 ```bash
-starttid=$(date -u +%s)
 bibel=(docker compose -f bibelord-rss/compose.prod.yml)
-spara_tillstand && "${bibel[@]}" up -d --build &&
+spara_tillstand && "${bibel[@]}" pull bibelord-rss &&
+    starttid=$(date -u +%s) && "${bibel[@]}" up -d bibelord-rss &&
     "${bibel[@]}" exec -T bibelord-rss python -c '
 import json, sys, urllib.request, xml.etree.ElementTree as ET
 from datetime import datetime

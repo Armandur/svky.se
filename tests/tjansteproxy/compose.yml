@@ -23,8 +23,7 @@ services:
       - ./app/static/fonts:/fonts:ro
     networks: [tjanster]
   bibelord-rss:
-    build:
-      context: ./bibelord-rss
+    image: ${TJANS_BIBELORD_IMAGE:?}
     command: ["python", "-u", "/prov/bibelord_kalla.py"]
     environment:
       PYTHONPATH: /app

@@ -76,7 +76,8 @@ labels:
 
 Ge varje publik väg en fast omskrivning. Nyckeln `/` står för själva prefixet, till exempel `/bibelord`.
 Ange CORS som en JSON-lista. Utelämna etiketten om tjänsten saknar resurser som behöver CORS.
-Bibelords fullständiga exempel finns i [bibelord-rss/compose.staging.yml](../bibelord-rss/compose.staging.yml).
+Bibelords [Compose-fil för staging](../bibelord-rss/compose.staging.yml) visar alla etiketter.
+Compose-filen anger samma tjänstemål som imagen. Driftytan läser containerns sammanslagna etiketter.
 
 1. Starta tjänsten med `docker compose up -d` i rätt miljö.
    Öppna **Tjänstemål i staging** eller **Tjänstemål i produktion** i driftytan.
@@ -162,16 +163,18 @@ Provet använder ett stagingprojekt samtidigt för att kontrollera att miljöern
 
 ### Bibelord i lokal Compose
 
-Provet kör Bibelords egen image med en syntetisk källa på det interna målnätet.
+Provet hämtar Bibelords låsta GHCR-image och använder en syntetisk källa på det interna målnätet.
 Admin publicerar samma container under `/bibelord` och `/andraord` och publicerar sedan ett separat testmål.
 Provet kontrollerar widgeten med tom cache, RSS-varianterna och ett versbyte i öppna widgetar vid 390 och 1280 pixlar.
 Det stoppar Bibelord, inaktiverar prefixet, startar tjänsten och återställer revisionen från admin.
 Grannlänken ska ge samma HTTP 302 och Location under hela förloppet.
 
+Produktionsprovet använder samma volym när det återskapar containern. Det provar också upptäckt med enbart imagens tjänstemålsetiketter.
+
 ```sh
 SVKY_TJANSTEPROXY_PROV=1 \
 SVKY_TJANSTEPROXY_WEBBLASARE="$HOME/.local/share/shot-venv/bin/python" \
-  .venv/bin/python -m pytest -q -s tests/test_tjansteproxy_compose.py -k bibelord
+  .venv/bin/python -m pytest -q -s tests/test_bibelord_prod_compose.py tests/test_tjansteproxy_compose.py -k bibelord
 ```
 
 Kompatibilitetsprovet använde Chromium 53.0.2785.0 på det interna målnätet via Caddy.
@@ -184,12 +187,13 @@ Den öppna widgeten hämtade revisionen med `Origin: null` och visade nästa pro
 2. Ledaren pushar den mergade versionen efter pushklartecken. Stagingtimern hämtar och verifierar appens signerade image.
 3. Drift hämtar driftkoden för samma commit via driftytan. Drift förbereder staging enligt början av dokumentet.
 4. Drift skapar `bibelord-rss/.env` på stagingvärden med filrättighet `0600` och sätter `SVK_WEBAPI_KEY`.
-   Filen är gitignorerad och undantagen från Bibelords byggkontext.
+   Git ignorerar filen. Compose läser den när Bibelord startar.
    Bibelord skickar nyckeln i HTTP-huvudet `SvkAuthSvc-ApiKey`.
    Webbplatsens OpenAPI dokumenterar huvudet för Enheter v2. Stödet för `/api-v3/bibleword` är obekräftat.
    [OpenAPI för Enheter v2](https://www.svenskakyrkan.se/webapi/api-v2/swagger/Enheterv2/swagger.json)
 5. Drift startar stagingprofilens Caddy och publicerare. Det skapar målnätet `svky-staging_tjanster`.
-6. Drift bygger och startar Bibelord med kommandot nedan. Tjänsten behöver utgående DNS och HTTPS på port 443 till `www.svenskakyrkan.se`.
+6. Drift hämtar GHCR-imagen och startar Bibelord med kommandona nedan.
+   Tjänsten behöver utgående DNS och HTTPS på port 443 till `www.svenskakyrkan.se`.
    Det separata källnätet ger utgående trafik. Målcontainern publicerar ingen värdport.
 7. Drift granskar och godkänner `bibelord-rss` i driftytan.
 8. Drift kontrollerar appens `/healthz` på Caddys loopbackport och Bibelords hälsa i publicerarens statusfil.
@@ -202,7 +206,8 @@ Den öppna widgeten hämtade revisionen med `Origin: null` och visade nästa pro
 ```sh
 docker compose -p svky-staging -f docker-compose.staging.yml --env-file .env.staging \
   --profile tjansteproxy up -d --build caddy-tjanster publicerare
-docker compose -f bibelord-rss/compose.staging.yml up -d --build
+docker compose -f bibelord-rss/compose.staging.yml pull bibelord-rss &&
+  docker compose -f bibelord-rss/compose.staging.yml up -d bibelord-rss
 ```
 
 Efter godkännandet och hälsokontrollen pekar drift Serve till Caddy. Exemplet använder Caddys loopbackport 8003.
