@@ -3,6 +3,11 @@
 GitHub Actions bygger och publicerar Bibelord till `ghcr.io/armandur/bibelord-rss`.
 Källkoden och enhetsproven finns i [Armandur/bibelord-rss](https://github.com/Armandur/bibelord-rss).
 
+Under Tjänstemål i driftytan ser du körande digest, Compose-låset och vad GHCR-taggen `main` pekar på.
+Driftytan visar tidpunkten för registerkontrollen i svensk lokaltid.
+Samlaren återanvänder GHCR-svaret i fem minuter. Vid registerfel visar driftytan okänt.
+Samlaren hittar låsen i tjänsternas `compose.staging.yml` och `compose.prod.yml` via etiketten `se.svky.mal.id`.
+
 ## Byt digest
 
 1. Hämta den nya digesten från Bibelords GitHub Actions-körning.

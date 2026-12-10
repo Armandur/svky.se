@@ -15,6 +15,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from drift.tjansteproxy.regler import MAL_ID, Mal, tolka_malregister
+from drift.tjansteproxy.tjanstedigest import CACHEFIL, samla_digestar
 
 
 @dataclass(frozen=True)
@@ -25,6 +26,7 @@ class Miljo:
     envfil: str
     lagesnyckel: str
     resultat: str
+    tjanstecompose: str | None = None
 
     @property
     def nat(self) -> str:
@@ -38,6 +40,7 @@ STAGING = Miljo(
     ".env.staging",
     "tjanstemal",
     "tjanstemal-resultat.json",
+    "compose.staging.yml",
 )
 PRODUKTION = Miljo(
     "Produktion",
@@ -46,6 +49,7 @@ PRODUKTION = Miljo(
     ".env",
     "tjanstemal_produktion",
     "tjanstemal-produktion-resultat.json",
+    "compose.prod.yml",
 )
 MILJOER = (STAGING, PRODUKTION)
 PUBLICERARE = "publicerare"
@@ -223,7 +227,7 @@ def _mal_fran_etiketter(etiketter: dict) -> Mal:
     )
 
 
-def _upptack(miljo: Miljo) -> dict:
+def _upptack(miljo: Miljo, containrar_per_mal: dict | None = None) -> dict:
     try:
         [nat] = _docker("network", "inspect", miljo.nat)
         idn = list((nat.get("Containers") or {}).keys())
@@ -257,13 +261,18 @@ def _upptack(miljo: Miljo) -> dict:
                 raise ValueError("Värdnamnet behöver vara unikt för containern på tjänstenätet.")
         except ValueError as fel:
             upptackta[mal_id[:100]] = {"fel": str(fel)}
+            if containrar_per_mal is not None:
+                containrar_per_mal.pop(mal_id[:100], None)
         else:
             upptackta[mal_id] = {"mal": asdict(mal), "container": container["Id"]}
+            if containrar_per_mal is not None:
+                containrar_per_mal[mal_id] = container
     return upptackta
 
 
 def samla(tillstand: Path, miljo: Miljo) -> dict:
     data = {}
+    containrar = {}
     try:
         with _oppna_katalog(_registerkatalog(miljo)) as katalog:
             data["godkanda"] = _las_register(katalog)
@@ -273,9 +282,18 @@ def samla(tillstand: Path, miljo: Miljo) -> dict:
         data["registerfel"] = f"Kunde inte läsa målregistret. {fel}"
     if miljo == STAGING or "publicerare_saknas" not in data:
         try:
-            data["upptackta"] = _upptack(miljo)
+            data["upptackta"] = _upptack(miljo, containrar)
         except ValueError as fel:
             data["upptacktsfel"] = str(fel)
+    mal_idn = data.get("upptackta", {}).keys() | data.get("godkanda", {}).keys()
+
+    def skriv_cache(cache):
+        with _oppna_katalog(tillstand) as katalog:
+            _skriv_json(katalog, CACHEFIL, cache)
+
+    data["digestar"] = samla_digestar(
+        mal_idn, containrar, miljo.tjanstecompose, tillstand, _docker, skriv_cache
+    )
     try:
         data["resultat"] = json.loads((tillstand / miljo.resultat).read_text())
     except FileNotFoundError:
