@@ -101,10 +101,8 @@ staging redan kör imagen med fungerande WAL-kontroll är timern tyst.
    Compose-filen. Den provar apphälsa och att appen kan läsa WAL-filerna.
 
 Vid versionsglapp visar driftytan att staging väntar på matchande driftkod.
-Journalen visar kandidatrevisionen och utcheckningens revision. Om Git
-saknar kandidatens ämnesrad frågar timern origin i en tillfällig katalog.
-Kör **Hämta driftkod** och starta sedan uppdateringen igen. Timern flyttar
-aldrig utcheckningen.
+Följ [koderna i produktionskörlistan](produktionsbyte.md#2-hämta-och-rulla-ut-driftkod).
+Timern flyttar aldrig utcheckningen.
 
 **Servern hämtar, GitHub pushar inte.** Följden är att GitHub inte har någon
 åtkomst alls till värden: inget deploykonto, ingen sudoers-rad, ingen
@@ -150,90 +148,19 @@ och kräver ingen handpåläggning. En kanal som mest bär bra nyheter slutar ma
 
 ## Att ta en provad version vidare till produktion
 
-Läs vad staging FAKTISKT kör, inte vad du tror att den kör:
+Följ [produktionskörlistan](produktionsbyte.md) inför det första bytet för tjänstevägar och Bibelord.
+Den går från förberedelser och torrkörning till appbyte, Caddy-byte och aktivering av Bibelord.
+
+Vid senare appbyten använder du promoteringen med samma kontroller av staging, driftkod och backup.
+Ny app kräver inget Caddy-byte om Caddys driftkonfiguration är oförändrad.
 
 ```sh
-docker inspect --format '{{index .Config.Image}}' svky-staging-svky-1
+drift/svky-promotera.sh
+drift/svky-promotera.sh --ja
 ```
 
-Imagen bär också commiten den byggdes från, som en OCI-etikett. Frågan
-"vilken kod kör vi" har alltså ett svar utan uppslagstabell, och samma
-kommando fungerar på produktionens container:
-
-```sh
-docker inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' \
-  svky-staging-svky-1
-```
-
-Sätt SAMMA digest i produktionens `.env`, ersätt den rad som redan står där,
-och driftsätt:
-
-```sh
-${EDITOR:-nano} .env                 # byt SVKY_IMAGE
-docker compose config | grep 'image: ghcr'   # läs vad du faktiskt ska starta
-docker compose pull && docker compose up -d
-
-# Vänta in uppstarten. Kontrollen direkt efter up -d träffar ofta Caddy
-# medan appen ännu startar, och svarar 502 - vilket ser ut som ett fel
-# men bara är för tidigt frågat.
-until curl -sf -o /dev/null https://svky.se/healthz; do sleep 1; done
-echo "uppe"
-```
-
-Ingen ombyggnad. Samma image-lager som redan provats i staging startas i
-produktionen.
-
-`SVKY_IMAGE` är obligatorisk också i produktionen. Saknas den faller
-kommandot vid inläsningen av compose-filen, alltså innan något ändras -
-och det är en bättre utgång än att `:latest` tyst hämtar något ingen provat.
-Compose läser `.env` av sig själv, så `--env-file` behövs inte här.
-
-Kontrollen `docker compose config` finns med av en anledning: en redigerad
-`.env` är det enda ledet i kedjan där ett handgrepp kan bli fel, och raden
-visar vad som verkligen kommer att startas i stället för vad du tror att du
-skrev.
-
-### Promotera
-
-```sh
-drift/svky-promotera.sh          # visar vad som skulle ske
-drift/svky-promotera.sh --ja     # genomför
-```
-
-Inför första bytet med grinden, kör **Hämta driftkod** och **Rulla ut drift/**.
-Kontrollera sedan att driftytan visar den hämtade driftkoden.
-
-Promoteringen läser kandidatens digest ur stagings container och verifierar
-signaturen. Utcheckningens HEAD måste matcha kandidatens OCI-revision exakt.
-Om driftkoden ligger före staging, uppdatera och prova staging före bytet.
-Om utcheckningen ligger efter, kör **Hämta driftkod**.
-
-Skriptet jämför driftfilerna med commitens innehåll och kontrollerar effektiv
-Compose för båda miljöerna. Stagings körande container måste matcha digest,
-image-ID och Compose-hash. Produktionen måste köra den föregående digest som
-står i env-filen. Samma digest räcker först när appens konfiguration och
-WAL-filer också stämmer.
-
-Skriptet tar en konsekvent SQLite-backup och kräver godkänd
-`PRAGMA integrity_check`. Kandidatens `python -m app.namninventering` läser
-kopian med samma namnregler som migration 17. Åtgärda alla rapporterade
-krockar före bytet. Torrkörningen tar bara en tillfällig kopia och lämnar
-driftfiler, driftstatus och produktionens app orörda.
-
-Med `--ja` hämtar skriptet imagen före backupen. När namninventeringen
-är klar kontrollerar skriptet driftkoden och staging igen och sparar
-backupen. Det loggar föregående digest och hela listan i
-`schema_version`. Sedan byter det env-filen atomärt och startar bara
-appen. Efter start kontrollerar skriptet kandidatens identitet och apphälsa.
-Det kontrollerar därefter faktisk `TJANS_PUBLICERING=1` samt läsbara
-`links.db-wal` och `links.db-shm` i appcontainern. Driftytan visar
-apphälsa och tjänsteberedskap som två steg.
-
-Om pull faller ligger föregående env och app kvar. Vid fel efter env-bytet
-backar skriptet appen om hela schemalistan går att läsa och är oförändrad.
-Om schemat ändrats eller backningen faller visar skriptet aktuell env,
-observerad container, backup och föregående env. Då krävs manuell åtgärd.
-Skriptet återläser aldrig databasen automatiskt.
+Torrkörningen verifierar signatur, driftrevision, effektiv Compose, backup och namninventering.
+Med `--ja` byter skriptet appen och kontrollerar apphälsa och WAL.
 
 Cosign installeras en gång:
 
@@ -258,13 +185,6 @@ Vill du verifiera en enskild digest utan att befordra något:
 drift/svky-verifiera.sh ghcr.io/armandur/svky.se@sha256:<digest>
 ```
 
-### Resten av kedjan
-
-Detta är promotionens manuella form. Automatisk stagingdeploy och
-en promotionsyta är kvar (TASK-1689). Det betyder
-att det ännu är en människa som avgör vad som går ut - men numera en människa
-med en kontroll att luta sig mot.
-
 ## Databasen
 
 `data-staging/` är stagingens egen katalog och ligger i `.gitignore`.
@@ -279,15 +199,11 @@ alltså ingen, avsättning sker i adminytan där den syns i audit-loggen.
 
 ## Fallgropar
 
-- **En ändrad monterad konfigfil startar inte om något.** `up -d` jämför
-  tjänstens definition, inte innehållet i en bind-mount. Gäller Caddyfile i
-  produktionsstacken: rätt åtgärd är `docker compose restart caddy`, några
-  sekunders paus.
-- **`caddy reload` räcker inte efter `git merge`.** Compose monterar Caddyfilen
-  som en enskild fil, och en sådan mount följer filens inode, inte namnet.
-  git skriver en ny fil och byter namn på den, så containern ser kvar den
-  gamla. Reload svarar då "config is unchanged" och ändringen syns inte.
-  Reload fungerar bara när någon redigerar filen på plats.
+- **En ändrad Caddyfile kräver omstart.** `up -d` jämför Compose-definitionen.
+  Det jämför inte innehållet i den monterade filen. Git kan ge filen en ny inode medan containern behåller den gamla.
+  Vid en ren filändring, kör `docker compose restart caddy` i produktionsprojektet under ett godkänt avbrott.
+  `caddy reload` i den körande containern läser fortfarande filen från den gamla inoden.
+  Följ [körlistan](produktionsbyte.md#6-byt-caddy-och-starta-publiceraren) när du inför produktionspubliceraren.
 - **Byter tailnetet namn i Tailscale-adminen** slutar certifikaten gälla,
   eftersom de är utställda på FQDN:en. Kör `sudo tailscale serve reset` och
   båda serve-raderna igen, och rätta `BASE_URL` i `.env.staging`.
@@ -362,10 +278,11 @@ Utrullningsskriptet installerar kopian i `/usr/local/bin`.
 Det kopierar två path-enheter per miljö och deras gemensamma tjänstemall.
 Det ger registerjobbet rätt att nå markörerna i den befintliga begärankatalogen.
 Skriptet läser om systemd, aktiverar path-enheterna och startar om driftytan.
-Kontrollera att alla fem enheter är `active`.
+Kontrollera att driftytan och de fyra path-enheterna för tjänstemål är `active`.
 Staging behåller sina markörer och sitt senaste kvitto.
 Produktionsdelen har egna knappar, markörer och kvitton.
 Om produktionspubliceraren saknas visar driftytan det i produktionsdelen.
+Trasig Compose i ena miljön kan låsa båda måldelarna. Kontrollera båda konfigurationerna vid fel.
 
 Det finns **två knappar** för det här på driftytan:
 

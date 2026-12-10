@@ -9,15 +9,10 @@ Staging har en egen Caddy i Compose-profilen `tjansteproxy`.
 Tailscale Serve terminerar TLS. Caddy tar emot trafik från värdens loopbackport och skickar övriga vägar till kortlänksappen.
 Stagingens apphälsa och Mailpit behåller sina befintliga loopbackportar.
 
-## Kontrollera produktionens Caddy före byte
+## Produktionsbyte
 
-Kontrollera att den körande Caddy-containern har Compose-etiketten
-`com.docker.compose.project=svk-short`. Repot utgår från katalogen `~/svk-short`.
-Kontrollera att `/data` använder volymen `svk-short_caddy_data` och att
-`/config` använder `svk-short_caddy_config`.
-`/data` innehåller befintliga certifikat, privata nycklar och ACME-konton.
-Kör `caddy version` i den körande containern. Stoppa förberedelsen vid avvikande
-projekt eller monteringar, eller om den körande versionen är nyare än 2.11.4.
+Följ [produktionskörlistan](produktionsbyte.md) när du inför tjänstevägar och Bibelord.
+Den beskriver Caddys avbrott, återanvändning av certifikatvolymerna och hur du backar bytet.
 
 Produktions-Caddy och publiceraren läser samma `Caddyfile` och använder Caddy 2.11.4 med samma digest.
 De är de enda containrarna som delar admin-socketen. Socketen har rättighet `0600`.
@@ -93,7 +88,7 @@ Ange stagingens register i `.env.staging` med `SVKY_STAGING_TARGETS_DIR`.
 Ange produktionens register i `.env` med `SVKY_PROD_TARGETS_DIR`.
 Publicerarens skrivskyddade bindmontering på `/mal` måste peka på den förväntade katalogen.
 Jobbet avvisar en korsad eller gemensam registerkatalog.
-Följ [körlistan för driftkoden](staging.md#driftkoden-når-servern-för-hand) före första godkännandet.
+Följ [driftkodens steg i produktionskörlistan](produktionsbyte.md#2-hämta-och-rulla-ut-driftkod) före produktionsgodkännandet.
 
 Om Caddys admin-API är otillgängligt rapporterar publiceraren att den aktiva konfigurationen är okänd.
 Vid en brådskande återkallelse kan drift stoppa målcontainern.
@@ -227,14 +222,5 @@ Produktions-Caddy når Bibelord på port 8080 via `svk-short_tjanster`. Bibelord
 Källnätet ger utgående DNS och HTTPS till `www.svenskakyrkan.se` på port 443.
 Compose ger källnätet generell utgående trafik.
 
-Skapa `bibelord-rss/.env.prod` med filrättighet `0600` och sätt `SVK_WEBAPI_KEY` till produktionsnyckeln.
-Git och Docker undantar filen från versionshantering respektive byggkontext.
-Starta stacken från den granskade driftcommiten när produktionens målnät finns.
-
-```sh
-docker compose -f bibelord-rss/compose.prod.yml up -d --build
-```
-
-Drift godkänner `bibelord-rss` i driftytans produktionsdel. Produktionsadmin förhandsvisar och aktiverar prefixet separat.
-Kontrollera före publik aktivering att RSS ger HTTP 200 med en giltig vers.
-`/healthz` visar att processen svarar. `checked_at` i verscachen anger senaste lyckade hämtning.
+Följ [Bibelord-steget i produktionskörlistan](produktionsbyte.md#7-starta-och-aktivera-bibelord).
+Där finns kommandon för nyckelfilen, prov med första versen och återgång.

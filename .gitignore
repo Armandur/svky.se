@@ -38,6 +38,10 @@ tmp/gemini/
 # Stagingens egen databas, aldrig i git
 data-staging/
 
+# Målregister för staging och produktion
+/tjanstemal/
+/tjanstemal-staging/
+
 # Sessionsfiler och skräp, se TASK-1684
 tmp/
 .devdata/
