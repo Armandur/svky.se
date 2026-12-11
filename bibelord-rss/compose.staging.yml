@@ -1,7 +1,7 @@
 name: svky-staging-bibelord
 services:
   bibelord-rss:
-    image: ghcr.io/armandur/bibelord-rss@sha256:0a83cf9ef07d3a3c0083b9acd722702b99bd15271066663becda4880c2ff5c26
+    image: ghcr.io/armandur/bibelord-rss@sha256:52c896672980ad50f373c217000b4dccd0e46f1f33061e7c409f3fbbb81f9cde
     env_file: .env
     networks: [tjanster, kallnat]
     labels:
@@ -19,11 +19,14 @@ services:
          "/widget-assets/screen-refresh.js":"/widget-assets/screen-refresh.js",
          "/widget-assets/Spectral-Regular.ttf":"/widget-assets/Spectral-Regular.ttf",
          "/widget-assets/Spectral-Italic.ttf":"/widget-assets/Spectral-Italic.ttf",
+         "/widget-assets/dmsans-latin.woff2":"/widget-assets/dmsans-latin.woff2",
+         "/widget-assets/OFL-DMSans.txt":"/widget-assets/OFL-DMSans.txt",
          "/widget-assets/OFL.txt":"/widget-assets/OFL.txt"}
       se.svky.mal.cors: >-
         ["/widget/revision",
          "/widget-assets/Spectral-Regular.ttf",
-         "/widget-assets/Spectral-Italic.ttf"]
+         "/widget-assets/Spectral-Italic.ttf",
+         "/widget-assets/dmsans-latin.woff2"]
     volumes:
       - verses:/data
     restart: unless-stopped
